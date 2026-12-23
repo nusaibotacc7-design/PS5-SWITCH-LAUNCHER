@@ -47,6 +47,7 @@ static const SDL_Color GOLD  = {255, 205, 120, 255};
 static SDL_Window*   gWindow = nullptr;
 static SDL_Renderer* gRen = nullptr;
 static float         gTime = 0.0f;
+static int           gTheme = 0;  // 0 = PS5, 1 = PS4
 
 static float clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
 static float lerpf(float a, float b, float t) { return a + (b - a) * t; }
@@ -743,14 +744,14 @@ static void addRecent(const std::string& key) {
 static void saveConfig() {
     FILE* f = fopen(BASE_DIR "/config.txt", "w");
     if (!f) return;
-    fprintf(f, "%d %d\n", gAudio.sfxOn ? 1 : 0, gAudio.musicOn ? 1 : 0);
+    fprintf(f, "%d %d %d\n", gAudio.sfxOn ? 1 : 0, gAudio.musicOn ? 1 : 0, gTheme);
     fclose(f);
 }
 static void loadConfig() {
     FILE* f = fopen(BASE_DIR "/config.txt", "r");
     if (!f) return;
-    int a = 1, b = 1;
-    if (fscanf(f, "%d %d", &a, &b) == 2) { gAudio.sfxOn = a; gAudio.musicOn = b; }
+    int a = 1, b = 1, t = 0;
+    if (fscanf(f, "%d %d %d", &a, &b, &t) >= 2) { gAudio.sfxOn = a; gAudio.musicOn = b; gTheme = t == 1; }
     fclose(f);
 }
 
@@ -1040,7 +1041,7 @@ static std::vector<Particle> gParticles;
 static float rnd(float a, float b) { return a + (b - a) * (rand() / (float)RAND_MAX); }
 
 static void initParticles() {
-    gParticles.resize(110);
+    gParticles.resize(45);
     for (auto& p : gParticles) p = {rnd(0, SCREEN_W), rnd(0, SCREEN_H), rnd(6, 24), rnd(3, 11), rnd(0, 6.28f)};
 }
 
@@ -1056,6 +1057,7 @@ static void updateParticles(float dt) {
 }
 
 static void drawParticles(float alpha) {
+    if (gTheme) return;
     for (const auto& p : gParticles) {
         float tw = 0.45f + 0.55f * std::sin(gTime * 1.4f + p.phase * 3);
         int a = (int)(clampf(40 + 150 * tw, 0, 255) * alpha);
@@ -1090,6 +1092,13 @@ static void drawRibbon(float baseY, float amp, float freq, float speed, float th
 }
 
 static void drawAtmosphere() {
+    if (gTheme) {
+        gradientQuad(0, 0, SCREEN_W, SCREEN_H, rgba(20, 92, 168, 255), rgba(10, 60, 130, 255), rgba(3, 18, 58, 255), rgba(6, 34, 90, 255));
+        drawRibbon(430, 60, 4.0f, 0.5f, 110, rgba(120, 190, 255, 70));
+        drawRibbon(480, 46, 5.5f, -0.35f, 70, rgba(170, 220, 255, 60));
+        drawRibbon(540, 36, 3.5f, 0.25f, 130, rgba(60, 130, 230, 60));
+        return;
+    }
     gradientQuad(0, 0, SCREEN_W, SCREEN_H, rgba(16, 16, 30, 255), rgba(8, 10, 22, 255), rgba(3, 4, 10, 255), rgba(6, 6, 14, 255));
     float breathe = 0.85f + 0.15f * std::sin(gTime * 0.8f);
     // feixe de luz dourada no canto superior esquerdo
@@ -1378,7 +1387,7 @@ enum Focus { FOCUS_TOP, FOCUS_GAMES, FOCUS_BUTTONS, FOCUS_CARDS };
 enum Action {
     ACT_NONE, ACT_CLOSE, ACT_PLAY, ACT_SFX, ACT_MUSIC, ACT_CLEAR_CACHE, ACT_PROFILES, ACT_EXIT, ACT_SLEEP, ACT_SHUTDOWN,
     ACT_COVER, ACT_BACKGROUND, ACT_SRC_SGDB, ACT_SRC_LOCAL, ACT_RESTORE_ART, ACT_MOVE_TAB, ACT_MOVE_FIRST, ACT_RENAME,
-    ACT_HIDE, ACT_UNHIDE_ALL, ACT_KEY, ACT_BRIGHTNESS, ACT_CONTROLLERS, ACT_NET, ACT_MII, ACT_NEWUSER, ACT_POWER
+    ACT_HIDE, ACT_UNHIDE_ALL, ACT_KEY, ACT_BRIGHTNESS, ACT_CONTROLLERS, ACT_NET, ACT_MII, ACT_NEWUSER, ACT_POWER, ACT_THEME
 };
 
 struct MenuItem { std::string label; Action action; int arg = 0; };
@@ -1394,6 +1403,8 @@ struct Menu {
 struct App {
     bool running = true;
     bool locked = true;
+    bool grid = false;
+    float enter = 0, hx = 0, hy = 0;
     Screen screen = SCR_PROFILES;
     Focus focus = FOCUS_GAMES;
     int profileSel = 1;  // 0 = botao adicionar
@@ -1447,6 +1458,7 @@ static void setTab(int tab) {
     app.gameAnim = 0;
     app.selTime = 0;
     app.focus = FOCUS_GAMES;
+    app.enter = 0;
 }
 
 // reconstroi a aba atual mantendo a selecao dentro dos limites
@@ -1475,6 +1487,7 @@ static void openSettings() {
     openMenu("Configurações", {},
              {{gAudio.sfxOn ? "Efeitos sonoros: Ligados" : "Efeitos sonoros: Desligados", ACT_SFX},
               {gAudio.musicOn ? "Música ambiente: Ligada" : "Música ambiente: Desligada", ACT_MUSIC},
+              {gTheme ? "Tema: PS4" : "Tema: PS5", ACT_THEME},
               {"Brilho da tela", ACT_BRIGHTNESS},
               {"Controles", ACT_CONTROLLERS},
               {"Status da rede", ACT_NET},
@@ -1730,7 +1743,7 @@ static void pollJob() {
 
 static void addUser() {
     Result rc = pselShowUserCreator();
-    if (R_FAILED(rc)) { app.showToast(format("Criar usuário: erro 0x%X", rc)); return; }
+    if (R_FAILED(rc)) { app.showToast(format("Crie em Configurações do console > Usuários (0x%X)", rc)); return; }
     loadProfiles();
     app.activeProfile = 0;
     app.profileSel = (int)gProfiles.size();
@@ -1780,8 +1793,12 @@ static void runAction(Action a, int arg) {
             HidLaControllerSupportArg arg2;
             hidLaCreateControllerSupportArg(&arg2);
             arg2.hdr.enable_single_mode = 0;  // com 1, o applet pode retornar sem abrir a tela
+            arg2.hdr.player_count_max = 4;
+            padConfigureInput(4, HidNpadStyleSet_NpadStandard);
             Result rc = hidLaShowControllerSupport(nullptr, &arg2);
-            if (R_FAILED(rc)) app.showToast(format("Controles: erro 0x%X", rc));
+            padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+            // 0x5D59 tambem ocorre quando a tela e fechada sem confirmar
+            if (R_FAILED(rc) && rc != 0x5D59) app.showToast(format("Controles: erro 0x%X", rc));
             break;
         }
         case ACT_MII: miiLaShowMiiEdit(MiiSpecialKeyCode_Normal); break;
@@ -1789,6 +1806,13 @@ static void runAction(Action a, int arg) {
             addUser();
             break;
         case ACT_POWER: openPowerMenu(); break;
+        case ACT_THEME:
+            gTheme = !gTheme;
+            saveConfig();
+            app.focus = FOCUS_GAMES;
+            app.fade = 1.0f;
+            app.enter = 0;
+            break;
         case ACT_NET: {
             NifmInternetConnectionType type;
             NifmInternetConnectionStatus st;
@@ -1984,6 +2008,24 @@ static void handleInput(u64 k) {
     // ---- HOME ----
     if ((k & HidNpadButton_L) && app.tab > -1) { setTab(app.tab - 1); gAudio.play(SFX_TAB); return; }
     if ((k & HidNpadButton_R) && app.tab < 2) { setTab(app.tab + 1); gAudio.play(SFX_TAB); return; }
+    if (k & HidNpadButton_Y) {
+        app.grid = !app.grid;
+        app.focus = FOCUS_GAMES;
+        app.gameAnim = (float)app.game;
+        gAudio.play(SFX_TAB);
+        return;
+    }
+    if (app.grid) {
+        int n = (int)gView.size();
+        if (b) { app.grid = false; gAudio.play(SFX_BACK); }
+        else if ((k & HidNpadButton_X) && current()) openOptions();
+        else if (left) selectGame(app.game - 1);
+        else if (right) selectGame(app.game + 1);
+        else if (up) selectGame(app.game - 6);
+        else if (dn && app.game / 6 < (n - 1) / 6) selectGame(std::min(n - 1, app.game + 6));
+        else if (a) launchGame();
+        return;
+    }
     if (b) {
         gAudio.play(SFX_BACK);
         goProfiles();
@@ -2011,7 +2053,7 @@ static void handleInput(u64 k) {
             if (left) selectGame(app.game - 1);
             if (right) selectGame(app.game + 1);
             if (up) { app.focus = FOCUS_TOP; gAudio.play(SFX_MOVE); }
-            if (dn && current()) { app.focus = FOCUS_BUTTONS; app.buttonSel = 0; gAudio.play(SFX_MOVE); }
+            if (dn && current() && !gTheme) { app.focus = FOCUS_BUTTONS; app.buttonSel = 0; gAudio.play(SFX_MOVE); }
             if (a) launchGame();
             break;
         case FOCUS_BUTTONS:
@@ -2058,6 +2100,9 @@ static void update(float dt) {
     app.gameAnim = approachf(app.gameAnim, (float)app.game, 14, dt);
     app.cardsAnim = approachf(app.cardsAnim, app.focus == FOCUS_CARDS ? 1.0f : 0.0f, 12, dt);
     app.parallax = approachf(app.parallax, 0, 4, dt);
+    app.enter = approachf(app.enter, 1, 7, dt);
+    app.hx = approachf(app.hx, (float)(app.game % 18 % 6), 18, dt);
+    app.hy = approachf(app.hy, (float)(app.game % 18 / 6), 18, dt);
     app.bgT = std::min(1.0f, app.bgT + dt * 2.2f);
 
     if (app.launchTime > 0) {
@@ -2376,6 +2421,57 @@ static void renderDetails() {
     drawText("Abrir o Álbum", c2.x + 204, c2.y + 80, 17, rgba(200, 206, 226, 230));
 }
 
+static void shade(int a);
+
+static void renderGrid() {
+    shade(120);
+    int n = (int)gView.size(), first = app.game / 18 * 18;
+    float x0 = 140, y0 = 92 + 40 * (1 - app.enter), step = 170;
+    for (int i = first; i < n && i < first + 18; i++) {
+        SDL_FRect r = {x0 + (i - first) % 6 * step, y0 + (i - first) / 6 * step, 150, 150};
+        drawCard(gItems[gView[i]], r, gTheme ? 4 : 18, app.enter);
+    }
+    SDL_FRect h = {x0 + app.hx * step - 6, y0 + app.hy * step - 6, 162, 162};
+    glowBorder(h, gTheme ? 6 : 22, 1.0f);
+    drawCard(*current(), h, gTheme ? 6 : 22, 1.0f);
+    drawText(ellipsize(current()->name, 26, true, 900), SCREEN_W / 2, 620, 26, WHITE, 1, true);
+    drawHints({{GLYPH_A, "Abrir"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Voltar"}});
+}
+
+static void renderClassic() {
+    const float anchor = 150, small = 150, big = 236, gap = 8, top = 112;
+    int n = (int)gView.size();
+    float slide = 220 * (1 - app.enter);
+    for (int i = 0; i < n; i++) {
+        float d = i - app.gameAnim;
+        float f = clampf(1 - std::fabs(d), 0, 1);
+        float w = lerpf(small, big, f);
+        // vizinhos se afastam do bloco selecionado
+        float x = anchor + slide + d * (small + gap) + clampf(d, 0, 1) * (big - small);
+        if (x + w < 0 || x > SCREEN_W) continue;
+        SDL_FRect r = {x, top, w, w};
+        drawCard(gItems[gView[i]], r, 3, app.enter);
+        if (i != app.game) continue;
+        SDL_FRect bar = {x, top + w, w, 48};
+        fillRounded(bar, 3, rgba(8, 40, 92, 235));
+        drawText(current()->kind == K_GAME ? "Iniciar" : "Abrir", x + w / 2, bar.y + 11, 21, WHITE, 1);
+        if (app.focus == FOCUS_GAMES) glowBorder({x, top, w, w + 48}, 4, f);
+    }
+    const Item& g = *current();
+    float in = clampf(app.selTime * 3.5f, 0.0f, 1.0f);
+    drawText(ellipsize(g.name, 32, false, 780), anchor + big + 20 + 30 * (1 - in), top + big + 6, 32, withAlpha(WHITE, in));
+    SDL_FRect panel = {anchor, 428 + 30 * (1 - in), 900, 224};
+    fillRounded(panel, 6, rgba(255, 255, 255, (int)(36 * in)));
+    strokeRounded(panel, 6, 1.5f, rgba(255, 255, 255, (int)(110 * in)));
+    SDL_FRect art = {panel.x + 14, panel.y + 14, 348, 196};
+    if (app.bgCur) fillRounded(art, 4, rgba(255, 255, 255, (int)(255 * in)), app.bgCur, coverUV(app.bgCur, art.w, art.h));
+    float tx = art.x + art.w + 24;
+    drawText(ellipsize(g.publisher, 22, false, 480), tx, panel.y + 30, 22, withAlpha(WHITE, in));
+    drawText(g.version.empty() ? std::string("Instalado") : "Versão " + g.version, tx, panel.y + 72, 19, withAlpha(WHITE, in * 0.8f));
+    if (app.selTime > 0.25f) drawText(playTime(g), tx, panel.y + 108, 19, withAlpha(WHITE, in * 0.8f));
+    drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Grade"}});
+}
+
 static void renderHome() {
     renderBackground();
     drawParticles(0.25f);
@@ -2383,10 +2479,14 @@ static void renderHome() {
     if (!current()) {
         drawText(std::string("Nada na aba ") + TAB_NAMES[app.tab + 1], SCREEN_W / 2, 320, 30, WHITE, 1);
         drawText("Use as opções de um item para movê-lo para cá", SCREEN_W / 2, 370, 20, rgba(200, 206, 226, 230), 1);
+    } else if (app.grid) {
+        renderGrid();
+    } else if (gTheme) {
+        renderClassic();
     } else {
         renderCarousel();
         renderDetails();
-        drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}});
+        drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Grade"}});
     }
 }
 
@@ -2585,9 +2685,10 @@ int main(int argc, char** argv) {
         Uint64 last = SDL_GetPerformanceCounter();
         const double freq = (double)SDL_GetPerformanceFrequency();
 
+        float idle = 0;
         while (app.running && appletMainLoop()) {
             Uint64 now = SDL_GetPerformanceCounter();
-            float dt = clampf((float)((now - last) / freq), 0.0f, 0.05f);
+            float dt = clampf((float)((now - last) / freq), 0.0f, 0.1f);
             last = now;
             gFrame++;
 
@@ -2596,6 +2697,7 @@ int main(int argc, char** argv) {
                 if (e.type == SDL_QUIT) app.running = false;
 
             input.update(dt);
+            idle = (input.down || input.held) ? 0.0f : idle + dt;
             handleInput(input.down);
             update(dt);
 
@@ -2608,6 +2710,7 @@ int main(int argc, char** argv) {
                 renderOverlays();
             }
             SDL_RenderPresent(gRen);
+
         }
     }
 
