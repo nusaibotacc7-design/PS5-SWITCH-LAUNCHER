@@ -48,6 +48,7 @@ static SDL_Window*   gWindow = nullptr;
 static SDL_Renderer* gRen = nullptr;
 static float         gTime = 0.0f;
 static int           gTheme = 0;  // 0 = PS5, 1 = PS4
+static int           gColor = 0;  // fundo PS4: azul, vermelho, roxo
 
 static float clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
 static float lerpf(float a, float b, float t) { return a + (b - a) * t; }
@@ -81,7 +82,7 @@ static std::string titleHex(u64 id) { return format("%016" PRIX64, id); }
 // ============================================================================
 static void roundedPath(const SDL_FRect& r, float rad, std::vector<SDL_FPoint>& pts, std::vector<SDL_FPoint>& nrm) {
     rad = clampf(rad, 0.5f, std::min(r.w, r.h) * 0.5f);
-    const int seg = rad > 30 ? 24 : 10;
+    const int seg = rad > 30 ? 24 : (rad > 8 ? 10 : 4);
     const float cx[4] = {r.x + r.w - rad, r.x + rad, r.x + rad, r.x + r.w - rad};
     const float cy[4] = {r.y + r.h - rad, r.y + r.h - rad, r.y + rad, r.y + rad};
     pts.clear();
@@ -363,19 +364,28 @@ struct Audio {
         return "";
     }
 
-    void init() {
-        if (Mix_OpenAudio(48000, AUDIO_S16SYS, 2, 1024) != 0) return;
-        ok = true;
-        Uint16 fmt = 0;
-        Mix_QuerySpec(&rate, &fmt, &channels);
-        Mix_AllocateChannels(8);
-        Mix_ReserveChannels(1);
+    bool s16 = false;
+
+    void loadSfx() {
+        if (!ok) return;
+        for (int i = 0; i < SFX_COUNT; i++) {
+            for (int c = 1; c < 8; c++) Mix_HaltChannel(c);
+            if (chunk[i]) Mix_FreeChunk(chunk[i]);
+            chunk[i] = nullptr;
+            pcm[i].clear();
+        }
         const char* names[SFX_COUNT] = {"move.wav", "select.wav", "back.wav", "tab.wav"};
         for (int i = 0; i < SFX_COUNT; i++) {
-            std::string p = findSfx(names[i]);
+            std::string p = findSfx((std::string(gTheme ? "ps4/" : "ps5/") + names[i]).c_str());
+            if (p.empty() && !gTheme) p = findSfx(names[i]);
             if (!p.empty()) chunk[i] = Mix_LoadWAV(p.c_str());
         }
-        bool s16 = fmt == AUDIO_S16SYS;
+        if (s16 && gTheme) {
+            if (!chunk[SFX_MOVE]) synth(pcm[SFX_MOVE], 0.08f, {{988, 0, 0.07f, 0.18f, 55}});
+            if (!chunk[SFX_SELECT]) synth(pcm[SFX_SELECT], 0.35f, {{660, 0, 0.14f, 0.2f, 18}, {990, 0.08f, 0.24f, 0.18f, 14}});
+            if (!chunk[SFX_BACK]) synth(pcm[SFX_BACK], 0.22f, {{494, 0, 0.1f, 0.2f, 24}, {330, 0.06f, 0.14f, 0.2f, 20}});
+            if (!chunk[SFX_TAB]) synth(pcm[SFX_TAB], 0.2f, {{740, 0, 0.1f, 0.16f, 28}, {1110, 0.04f, 0.12f, 0.12f, 28}});
+        }
         if (s16) {
             if (!chunk[SFX_MOVE]) synth(pcm[SFX_MOVE], 0.14f, {{1760, 0, 0.11f, 0.16f, 38}, {2637, 0.006f, 0.09f, 0.07f, 50}});
             if (!chunk[SFX_SELECT]) synth(pcm[SFX_SELECT], 0.65f, {{523.25f, 0, 0.5f, 0.14f, 7}, {659.25f, 0.03f, 0.5f, 0.13f, 7}, {783.99f, 0.06f, 0.5f, 0.12f, 7}, {1046.5f, 0.09f, 0.52f, 0.11f, 8}});
@@ -385,6 +395,17 @@ struct Audio {
                 if (!chunk[i] && !pcm[i].empty())
                     chunk[i] = Mix_QuickLoad_RAW((Uint8*)pcm[i].data(), (Uint32)(pcm[i].size() * sizeof(Sint16)));
         }
+    }
+
+    void init() {
+        if (Mix_OpenAudio(48000, AUDIO_S16SYS, 2, 1024) != 0) return;
+        ok = true;
+        Uint16 fmt = 0;
+        Mix_QuerySpec(&rate, &fmt, &channels);
+        Mix_AllocateChannels(8);
+        Mix_ReserveChannels(1);
+        s16 = fmt == AUDIO_S16SYS;
+        loadSfx();
         std::string bgm = findSfx("bgm.ogg");
         if (!bgm.empty()) music = Mix_LoadMUS(bgm.c_str());
         if (!music && s16) {
@@ -435,7 +456,7 @@ struct Profile {
     SDL_Texture* avatar = nullptr;
 };
 
-enum Kind { K_GAME, K_BREW, K_ALBUM, K_MUSIC };
+enum Kind { K_GAME, K_BREW, K_ALBUM, K_MUSIC, K_FOLDER };
 
 struct Item {
     Kind kind = K_GAME;
@@ -712,7 +733,7 @@ static void saveLayout() {
     FILE* f = fopen(BASE_DIR "/layout.tmp", "w");
     if (!f) return;
     for (const Item& it : gItems)
-        fprintf(f, "%s\t%d\t%d\t%d\t%s\n", it.key.c_str(), it.tab, it.hidden ? 1 : 0, it.order, it.name == it.original ? "" : it.name.c_str());
+        if (it.kind != K_FOLDER) fprintf(f, "%s\t%d\t%d\t%d\t%s\n", it.key.c_str(), it.tab, it.hidden ? 1 : 0, it.order, it.name == it.original ? "" : it.name.c_str());
     if (fclose(f) != 0) return;
     remove(BASE_DIR "/layout.txt");
     rename(BASE_DIR "/layout.tmp", BASE_DIR "/layout.txt");
@@ -744,14 +765,14 @@ static void addRecent(const std::string& key) {
 static void saveConfig() {
     FILE* f = fopen(BASE_DIR "/config.txt", "w");
     if (!f) return;
-    fprintf(f, "%d %d %d\n", gAudio.sfxOn ? 1 : 0, gAudio.musicOn ? 1 : 0, gTheme);
+    fprintf(f, "%d %d %d %d\n", gAudio.sfxOn ? 1 : 0, gAudio.musicOn ? 1 : 0, gTheme, gColor);
     fclose(f);
 }
 static void loadConfig() {
     FILE* f = fopen(BASE_DIR "/config.txt", "r");
     if (!f) return;
-    int a = 1, b = 1, t = 0;
-    if (fscanf(f, "%d %d %d", &a, &b, &t) >= 2) { gAudio.sfxOn = a; gAudio.musicOn = b; gTheme = t == 1; }
+    int a = 1, b = 1, t = 0, c = 0;
+    if (fscanf(f, "%d %d %d %d", &a, &b, &t, &c) >= 2) { gColor = c >= 0 && c < 3 ? c : 0; gAudio.sfxOn = a; gAudio.musicOn = b; gTheme = t == 1; }
     fclose(f);
 }
 
@@ -761,6 +782,13 @@ static void buildView(int tab) {
         for (auto& k : gRecent)
             for (size_t i = 0; i < gItems.size(); i++)
                 if (gItems[i].key == k && gItems[i].kind == K_GAME && !gItems[i].hidden) gView.push_back((int)i);
+        if (gTheme) {
+            if (gView.empty())
+                for (size_t i = 0; i < gItems.size(); i++)
+                    if (gItems[i].tab == 0 && !gItems[i].hidden) gView.push_back((int)i);
+            for (size_t i = 0; i < gItems.size(); i++)
+                if (gItems[i].kind == K_FOLDER) gView.push_back((int)i);
+        }
         return;
     }
     for (size_t i = 0; i < gItems.size(); i++)
@@ -1067,8 +1095,10 @@ static void drawParticles(float alpha) {
 
 static void drawRibbon(float baseY, float amp, float freq, float speed, float thick, SDL_Color col) {
     const int N = 80;
-    std::vector<SDL_Vertex> v;
-    std::vector<int> idx;
+    static std::vector<SDL_Vertex> v;
+    static std::vector<int> idx;
+    v.clear();
+    idx.clear();
     for (int i = 0; i <= N; i++) {
         float x = (float)SCREEN_W * i / N;
         float u = (float)i / N;
@@ -1093,10 +1123,12 @@ static void drawRibbon(float baseY, float amp, float freq, float speed, float th
 
 static void drawAtmosphere() {
     if (gTheme) {
-        gradientQuad(0, 0, SCREEN_W, SCREEN_H, rgba(20, 92, 168, 255), rgba(10, 60, 130, 255), rgba(3, 18, 58, 255), rgba(6, 34, 90, 255));
-        drawRibbon(430, 60, 4.0f, 0.5f, 110, rgba(120, 190, 255, 70));
-        drawRibbon(480, 46, 5.5f, -0.35f, 70, rgba(170, 220, 255, 60));
-        drawRibbon(540, 36, 3.5f, 0.25f, 130, rgba(60, 130, 230, 60));
+        const SDL_Color top[3] = {{20, 92, 168, 255}, {160, 34, 48, 255}, {104, 48, 160, 255}};
+        const SDL_Color bot[3] = {{4, 24, 70, 255}, {56, 6, 18, 255}, {30, 10, 60, 255}};
+        gradientQuad(0, 0, SCREEN_W, SCREEN_H, top[gColor], top[gColor], bot[gColor], bot[gColor]);
+        drawRibbon(430, 60, 4.0f, 0.5f, 110, rgba(255, 255, 255, 34));
+        drawRibbon(480, 46, 5.5f, -0.35f, 70, rgba(255, 255, 255, 28));
+        drawRibbon(540, 36, 3.5f, 0.25f, 130, rgba(255, 255, 255, 20));
         return;
     }
     gradientQuad(0, 0, SCREEN_W, SCREEN_H, rgba(16, 16, 30, 255), rgba(8, 10, 22, 255), rgba(3, 4, 10, 255), rgba(6, 6, 14, 255));
@@ -1387,7 +1419,7 @@ enum Focus { FOCUS_TOP, FOCUS_GAMES, FOCUS_BUTTONS, FOCUS_CARDS };
 enum Action {
     ACT_NONE, ACT_CLOSE, ACT_PLAY, ACT_SFX, ACT_MUSIC, ACT_CLEAR_CACHE, ACT_PROFILES, ACT_EXIT, ACT_SLEEP, ACT_SHUTDOWN,
     ACT_COVER, ACT_BACKGROUND, ACT_SRC_SGDB, ACT_SRC_LOCAL, ACT_RESTORE_ART, ACT_MOVE_TAB, ACT_MOVE_FIRST, ACT_RENAME,
-    ACT_HIDE, ACT_UNHIDE_ALL, ACT_KEY, ACT_BRIGHTNESS, ACT_CONTROLLERS, ACT_NET, ACT_MII, ACT_NEWUSER, ACT_POWER, ACT_THEME
+    ACT_HIDE, ACT_UNHIDE_ALL, ACT_KEY, ACT_BRIGHTNESS, ACT_CONTROLLERS, ACT_NET, ACT_MII, ACT_NEWUSER, ACT_POWER, ACT_THEME, ACT_COLOR
 };
 
 struct MenuItem { std::string label; Action action; int arg = 0; };
@@ -1500,12 +1532,16 @@ static void openSettings() {
               {"Trocar de usuário", ACT_PROFILES},
               {"Fechar o launcher", ACT_EXIT},
               {"Voltar", ACT_CLOSE}});
+    if (gTheme) {
+        const char* n[3] = {"Cor do fundo: Azul", "Cor do fundo: Vermelho", "Cor do fundo: Roxo"};
+        app.menu.items.insert(app.menu.items.begin() + 3, {n[gColor], ACT_COLOR});
+    }
     app.menu.full = true;
 }
 
 static void openOptions() {
     Item* g = current();
-    if (!g) return;
+    if (!g || g->kind == K_FOLDER) return;
     std::vector<MenuItem> m = {{g->kind == K_GAME ? "Jogar" : "Abrir", ACT_PLAY},
                                {"Trocar capa", ACT_COVER},
                                {"Trocar fundo", ACT_BACKGROUND},
@@ -1572,7 +1608,10 @@ static void launchGame() {
     Item* g = current();
     if (!g || app.launchTime > 0) return;
     gAudio.play(SFX_SELECT);
-    if (g->kind == K_ALBUM) {
+    if (g->kind == K_FOLDER) {
+        app.grid = false;
+        setTab(g->order);
+    } else if (g->kind == K_ALBUM) {
         openAlbum();
         if (app.albumPos == 0) showAlbum(0);
     } else if (g->kind == K_MUSIC) {
@@ -1601,6 +1640,7 @@ static void clearCache() {
 
 static void goProfiles() {
     app.screen = SCR_PROFILES;
+    app.grid = false;
     app.powerFocus = false;
     app.profileSel = app.activeProfile + 1;
     app.fade = 1.0f;
@@ -1745,7 +1785,6 @@ static void addUser() {
     Result rc = pselShowUserCreator();
     if (R_FAILED(rc)) { app.showToast(format("Crie em Configurações do console > Usuários (0x%X)", rc)); return; }
     loadProfiles();
-    app.activeProfile = 0;
     app.profileSel = (int)gProfiles.size();
 }
 
@@ -1806,10 +1845,19 @@ static void runAction(Action a, int arg) {
             addUser();
             break;
         case ACT_POWER: openPowerMenu(); break;
+        case ACT_COLOR:
+            gColor = (gColor + 1) % 3;
+            saveConfig();
+            openSettings();
+            app.menu.sel = sel;
+            break;
         case ACT_THEME:
             gTheme = !gTheme;
             saveConfig();
-            app.focus = FOCUS_GAMES;
+            gAudio.loadSfx();
+            app.grid = false;
+            app.topSel = 0;
+            setTab(gRecent.empty() && !gTheme ? 0 : -1);
             app.fade = 1.0f;
             app.enter = 0;
             break;
@@ -1924,6 +1972,8 @@ struct Input {
     }
 };
 
+static void runAction(Action a, int arg);
+
 static void handleInput(u64 k) {
     bool left = k & HidNpadButton_AnyLeft, right = k & HidNpadButton_AnyRight;
     bool up = k & HidNpadButton_AnyUp, dn = k & HidNpadButton_AnyDown;
@@ -1999,15 +2049,15 @@ static void handleInput(u64 k) {
                 app.activeProfile = app.profileSel - 1;
                 app.screen = SCR_HOME;
                 app.fade = 1.0f;
-                setTab(gRecent.empty() ? 0 : -1);
+                setTab(gRecent.empty() && !gTheme ? 0 : -1);
             }
         }
         return;
     }
 
     // ---- HOME ----
-    if ((k & HidNpadButton_L) && app.tab > -1) { setTab(app.tab - 1); gAudio.play(SFX_TAB); return; }
-    if ((k & HidNpadButton_R) && app.tab < 2) { setTab(app.tab + 1); gAudio.play(SFX_TAB); return; }
+    if (!gTheme && (k & HidNpadButton_L) && app.tab > -1) { setTab(app.tab - 1); gAudio.play(SFX_TAB); return; }
+    if (!gTheme && (k & HidNpadButton_R) && app.tab < 2) { setTab(app.tab + 1); gAudio.play(SFX_TAB); return; }
     if (k & HidNpadButton_Y) {
         app.grid = !app.grid;
         app.focus = FOCUS_GAMES;
@@ -2027,8 +2077,8 @@ static void handleInput(u64 k) {
         return;
     }
     if (b) {
-        gAudio.play(SFX_BACK);
-        goProfiles();
+        if (gTheme && app.tab >= 0) { gAudio.play(SFX_BACK); setTab(-1); }
+        else app.focus = FOCUS_GAMES;
         return;
     }
     if ((k & HidNpadButton_X) && current()) {
@@ -2037,6 +2087,24 @@ static void handleInput(u64 k) {
         return;
     }
 
+    if (gTheme && app.focus == FOCUS_TOP) {
+        if (left && app.topSel > 0) { app.topSel--; gAudio.play(SFX_MOVE); }
+        if (right && app.topSel < 6) { app.topSel++; gAudio.play(SFX_MOVE); }
+        if (dn) { app.focus = FOCUS_GAMES; gAudio.play(SFX_MOVE); }
+        if (a) {
+            gAudio.play(SFX_SELECT);
+            switch (app.topSel) {
+                case 0: searchGame(); break;
+                case 1: openAlbum(); if (app.albumPos == 0) showAlbum(0); break;
+                case 2: runAction(ACT_CONTROLLERS, 0); break;
+                case 3: runAction(ACT_NET, 0); break;
+                case 4: goProfiles(); break;
+                case 5: openSettings(); break;
+                default: openPowerMenu(); break;
+            }
+        }
+        return;
+    }
     switch (app.focus) {
         case FOCUS_TOP:
             if (left && app.topSel > 0) { app.topSel--; gAudio.play(SFX_MOVE); }
@@ -2130,7 +2198,7 @@ static void update(float dt) {
     if (g) {
         app.selTime += dt;
         // espera a selecao estabilizar antes de buscar
-        if (app.screen == SCR_HOME && app.selTime > 0.25f) gWalls.request(g->id);
+        if (app.screen == SCR_HOME && !gTheme && app.selTime > 0.25f) gWalls.request(g->id);
         want = gWalls.get(g->id);
         // mantem o fundo anterior enquanto o novo carrega (evita o "pisca")
         if (!want) want = (app.bgCur && !gWalls.failedAt.count(g->id)) ? app.bgCur : g->blur;
@@ -2251,6 +2319,7 @@ static void drawBgLayer(SDL_Texture* t, float alpha, float offset) {
 }
 
 static void renderBackground() {
+    if (gTheme) { drawAtmosphere(); return; }
     if (!app.bgCur || app.bgT < 1) drawAtmosphere();  // o wallpaper cobre a tela toda
     drawBgLayer(app.bgPrev, app.bgT < 1 ? 1.0f : 0.0f, app.parallax * 0.3f);
     drawBgLayer(app.bgCur, app.bgT, app.parallax);
@@ -2314,6 +2383,10 @@ static void drawCard(const Item& g, SDL_FRect r, float rad, float alpha) {
         line(cx - 6 * u, cy + 16 * u, cx - 6 * u, cy - 20 * u, 4 * u, c);
         line(cx + 27 * u, cy + 10 * u, cx + 27 * u, cy - 26 * u, 4 * u, c);
         line(cx - 6 * u, cy - 20 * u, cx + 27 * u, cy - 26 * u, 7 * u, c);
+    } else if (g.kind == K_FOLDER) {
+        fillRounded({cx - 30 * u, cy - 26 * u, 28 * u, 14 * u}, 3 * u, c);
+        fillRounded({cx - 30 * u, cy - 18 * u, 60 * u, 36 * u}, 4 * u, c);
+        drawText(g.name, cx, r.y + r.h - 30, 16, c, 1);
     } else {
         drawText(ellipsize(g.name, 14, false, (int)r.w - 10), cx, cy - 10, 14, c, 1);
     }
@@ -2438,44 +2511,68 @@ static void renderGrid() {
     drawHints({{GLYPH_A, "Abrir"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Voltar"}});
 }
 
+static void renderTopPS4() {
+    const char* names[7] = {"Buscar", "Álbum", "Controles", "Rede", "Usuário", "Configurações", "Energia"};
+    gradientQuad(0, 0, SCREEN_W, 92, rgba(0, 0, 0, 70), rgba(0, 0, 0, 70), rgba(0, 0, 0, 30), rgba(0, 0, 0, 30));
+    for (int i = 0; i < 7; i++) {
+        float x = 340 + i * 100.0f, y = 38;
+        bool f = app.focus == FOCUS_TOP && app.topSel == i;
+        if (f) {
+            fillRounded({x - 34, y - 30, 68, 60}, 3, rgba(255, 255, 255, 50));
+            drawText(names[i], x, 70, 17, WHITE, 1);
+        }
+        if (i == 0) iconSearch(x, y, WHITE);
+        else if (i == 1) {
+            strokeRounded({x - 14, y - 11, 28, 22}, 3, 2.5f, WHITE);
+            line(x - 9, y + 6, x, y - 3, 2.5f, WHITE);
+            line(x, y - 3, x + 9, y + 6, 2.5f, WHITE);
+        } else if (i == 2) iconPad(x, y, WHITE);
+        else if (i == 3) {
+            for (int k = 0; k < 4; k++) fillRounded({x - 14 + k * 8.0f, y + 8 - k * 6.0f, 5, 4 + k * 6.0f}, 1, WHITE);
+        } else if (i == 4) drawAvatar(gProfiles[app.activeProfile], x, y, 18);
+        else if (i == 5) iconGear(x, y, WHITE);
+        else iconPower(x, y, WHITE);
+    }
+    drawText(ellipsize(gProfiles[app.activeProfile].name, 18, false, 220), 48, 28, 18, WHITE);
+    drawText(clockText(), SCREEN_W - 48, 28, 22, WHITE, 2);
+}
+
 static void renderClassic() {
-    const float anchor = 150, small = 150, big = 236, gap = 8, top = 112;
+    const float anchor = 150, small = 150, big = 236, gap = 6, top = 136;
     int n = (int)gView.size();
     float slide = 220 * (1 - app.enter);
+    if (app.tab >= 0) drawText(TAB_NAMES[app.tab + 1], anchor, 102, 22, WHITE);
     for (int i = 0; i < n; i++) {
         float d = i - app.gameAnim;
-        float f = clampf(1 - std::fabs(d), 0, 1);
-        float w = lerpf(small, big, f);
-        // vizinhos se afastam do bloco selecionado
+        float w = lerpf(small, big, clampf(1 - std::fabs(d), 0, 1));
         float x = anchor + slide + d * (small + gap) + clampf(d, 0, 1) * (big - small);
         if (x + w < 0 || x > SCREEN_W) continue;
-        SDL_FRect r = {x, top, w, w};
-        drawCard(gItems[gView[i]], r, 3, app.enter);
+        drawCard(gItems[gView[i]], {x, top, w, w}, 3, app.enter);
         if (i != app.game) continue;
-        SDL_FRect bar = {x, top + w, w, 48};
-        fillRounded(bar, 3, rgba(8, 40, 92, 235));
-        drawText(current()->kind == K_GAME ? "Iniciar" : "Abrir", x + w / 2, bar.y + 11, 21, WHITE, 1);
-        if (app.focus == FOCUS_GAMES) glowBorder({x, top, w, w + 48}, 4, f);
+        fillRounded({x, top + w, w, 44}, 2, rgba(0, 0, 0, 110));
+        drawText(current()->kind == K_GAME ? "Iniciar" : "Abrir", x + w / 2, top + w + 9, 21, WHITE, 1);
+        if (app.focus == FOCUS_GAMES) glowBorder({x, top, w, w + 44}, 3, 1.0f);
     }
     const Item& g = *current();
     float in = clampf(app.selTime * 3.5f, 0.0f, 1.0f);
-    drawText(ellipsize(g.name, 32, false, 780), anchor + big + 20 + 30 * (1 - in), top + big + 6, 32, withAlpha(WHITE, in));
-    SDL_FRect panel = {anchor, 428 + 30 * (1 - in), 900, 224};
-    fillRounded(panel, 6, rgba(255, 255, 255, (int)(36 * in)));
-    strokeRounded(panel, 6, 1.5f, rgba(255, 255, 255, (int)(110 * in)));
-    SDL_FRect art = {panel.x + 14, panel.y + 14, 348, 196};
-    if (app.bgCur) fillRounded(art, 4, rgba(255, 255, 255, (int)(255 * in)), app.bgCur, coverUV(app.bgCur, art.w, art.h));
-    float tx = art.x + art.w + 24;
-    drawText(ellipsize(g.publisher, 22, false, 480), tx, panel.y + 30, 22, withAlpha(WHITE, in));
-    drawText(g.version.empty() ? std::string("Instalado") : "Versão " + g.version, tx, panel.y + 72, 19, withAlpha(WHITE, in * 0.8f));
-    if (app.selTime > 0.25f) drawText(playTime(g), tx, panel.y + 108, 19, withAlpha(WHITE, in * 0.8f));
+    drawText(ellipsize(g.name, 30, false, 800), anchor + big + 20, top + big + 6, 30, withAlpha(WHITE, in));
+    float py = 446 + 30 * (1 - in);
+    drawText("Novidades", anchor, py, 22, WHITE);
+    fillRounded({anchor, py + 36, 900, 176}, 3, rgba(255, 255, 255, (int)(34 * in)));
+    drawCard(g, {anchor + 14, py + 50, 148, 148}, 3, in);
+    float tx = anchor + 186;
+    drawText(ellipsize(g.name, 22, true, 690), tx, py + 56, 22, withAlpha(WHITE, in), 0, true);
+    std::string info = g.kind == K_FOLDER ? "Pasta" : g.publisher + (g.version.empty() ? "" : "  •  v" + g.version);
+    drawText(ellipsize(info, 19, false, 690), tx, py + 100, 19, withAlpha(WHITE, in * 0.85f));
+    if (app.selTime > 0.25f) drawText(playTime(g), tx, py + 138, 19, withAlpha(WHITE, in * 0.85f));
     drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Grade"}});
 }
 
 static void renderHome() {
     renderBackground();
     drawParticles(0.25f);
-    renderTopBar();
+    if (gTheme) renderTopPS4();
+    else renderTopBar();
     if (!current()) {
         drawText(std::string("Nada na aba ") + TAB_NAMES[app.tab + 1], SCREEN_W / 2, 320, 30, WHITE, 1);
         drawText("Use as opções de um item para movê-lo para cá", SCREEN_W / 2, 370, 20, rgba(200, 206, 226, 230), 1);
@@ -2537,7 +2634,24 @@ static void renderOverlays() {
         drawText(gJob.apply ? "Salvando imagem..." : "Buscando no SteamGridDB...", SCREEN_W / 2, 400, 22, WHITE, 1);
         drawHints({{GLYPH_B, "Cancelar"}});
     }
-    if (app.menu.open && app.menu.full) {
+    if (app.menu.open && app.menu.full && gTheme) {
+        drawAtmosphere();
+        const Menu& m = app.menu;
+        iconGear(108, 66, WHITE);
+        drawText(m.title, 140, 48, 32, WHITE);
+        line(64, 108, SCREEN_W - 64, 108, 1.5f, rgba(255, 255, 255, 120));
+        int first = std::max(0, m.sel - 8);
+        for (int i = first; i < (int)m.items.size() && i < first + 9; i++) {
+            SDL_FRect r = {160, 122.0f + (i - first) * 62, 960, 58};
+            if (i == m.sel) {
+                fillRounded(r, 2, rgba(255, 255, 255, 40));
+                glowBorder(r, 2, 0.8f);
+            }
+            strokeRounded({r.x + 18, r.y + 15, 28, 28}, 4, 2, WHITE);
+            drawText(m.items[i].label, r.x + 68, r.y + 15, 22, WHITE);
+            line(r.x + 68, r.y + 59, r.x + r.w, r.y + 59, 1.0f, rgba(255, 255, 255, 45));
+        }
+    } else if (app.menu.open && app.menu.full) {
         shade(248);
         const Menu& m = app.menu;
         drawText(m.title, 96, 48, 40, WHITE);
@@ -2586,9 +2700,14 @@ static void renderOverlays() {
     }
     if (app.launchTime > 0 && current()) {
         const Item& g = *current();
-        SDL_Texture* t = gWalls.get(g.id) ? gWalls.get(g.id) : g.blur;
+        if (gTheme) {
+            drawAtmosphere();
+            float w = 236 + 120 * clampf(app.launchTime / 0.9f, 0, 1);
+            drawCard(g, {(SCREEN_W - w) / 2, (SCREEN_H - w) / 2, w, w}, 3, 1.0f);
+        }
+        SDL_Texture* t = gTheme ? nullptr : gWalls.get(g.id) ? gWalls.get(g.id) : g.blur;
         float k = clampf(app.launchTime / 0.9f, 0, 1);
-        shade((int)(clampf(k * 3, 0, 1) * 255));
+        if (!gTheme) shade((int)(clampf(k * 3, 0, 1) * 255));
         if (t) {
             float z = 1.0f + 0.08f * k * k;
             SDL_FRect r = {SCREEN_W * (1 - z) / 2, SCREEN_H * (1 - z) / 2, SCREEN_W * z, SCREEN_H * z};
@@ -2644,6 +2763,8 @@ int main(int argc, char** argv) {
     mkdir(MEDIA_DIR, 0777);
     mkdir(CACHE_DIR, 0777);
     mkdir(BASE_DIR "/sfx", 0777);
+    mkdir(BASE_DIR "/sfx/ps4", 0777);
+    mkdir(BASE_DIR "/sfx/ps5", 0777);
     mkdir(BASE_DIR "/my-pictures", 0777);
 
     bool ok = SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) == 0;
@@ -2672,6 +2793,12 @@ int main(int argc, char** argv) {
         addSystem(K_ALBUM, "sys:album", "Álbum", 0xFF00000000000001ULL);
         addSystem(K_MUSIC, "sys:music", "Música", 0xFF00000000000002ULL);
         loadLayout();
+        const char* folders[3] = {"Jogos", "Mídia", "Homebrews"};
+        for (int t = 0; t < 3; t++) {
+            addSystem(K_FOLDER, folders[t], folders[t], 0xFF00000000000010ULL + t);
+            gItems.back().tab = 9;
+            gItems.back().order = t;
+        }
         buildView(0);
         loadRecent();
         loadConfig();
