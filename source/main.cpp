@@ -2538,3 +2538,93 @@ int main(int argc, char** argv) {
         PlFontData ext;
         if (R_SUCCEEDED(plGetSharedFontByType(&ext, PlSharedFontType_NintendoExt)))
             gExtFont = TTF_OpenFontRW(SDL_RWFromConstMem(ext.address, (int)ext.size), 1, 22);
+        createGlow();
+        initParticles();
+        loadingScreen(0);
+        loadProfiles();
+        loadGames(loadingScreen);
+        loadHomebrews(argc > 0 ? argv[0] : "", loadingScreen);
+        addSystem(K_ALBUM, "sys:album", "Álbum", 0xFF00000000000001ULL);
+        addSystem(K_MUSIC, "sys:music", "Música", 0xFF00000000000002ULL);
+        loadLayout();
+        buildView(0);
+        loadRecent();
+        loadConfig();
+        gAudio.init();
+        static AppletHookCookie cookie;
+        appletHook(&cookie, onApplet, nullptr);
+        gWalls.init(curlOk);
+
+        Input input;
+        input.init();
+        Uint64 last = SDL_GetPerformanceCounter();
+        const double freq = (double)SDL_GetPerformanceFrequency();
+
+        while (app.running && appletMainLoop()) {
+            Uint64 now = SDL_GetPerformanceCounter();
+            float dt = clampf((float)((now - last) / freq), 0.0f, 0.05f);
+            last = now;
+            gFrame++;
+
+            SDL_Event e;
+            while (SDL_PollEvent(&e))
+                if (e.type == SDL_QUIT) app.running = false;
+
+            input.update(dt);
+            handleInput(input.down);
+            update(dt);
+
+            SDL_SetRenderDrawColor(gRen, 0, 0, 0, 255);
+            SDL_RenderClear(gRen);
+            if (app.locked) renderLock();
+            else {
+                if (app.screen == SCR_PROFILES) renderProfiles();
+                else renderHome();
+                renderOverlays();
+            }
+            SDL_RenderPresent(gRen);
+        }
+    }
+
+    // ---- limpeza ----
+    if (gJob.busy()) {
+        SDL_AtomicSet(&gJob.cancel, 1);
+        SDL_WaitThread(gJob.thread, nullptr);
+    }
+    for (auto& r : gJob.results)
+        if (r.surf) SDL_FreeSurface(r.surf);
+    freeArt();
+    showAlbum(-1);
+    gWalls.shutdown();
+    gAudio.shutdown();
+    for (auto& g : gItems) {
+        if (g.icon) SDL_DestroyTexture(g.icon);
+        if (g.blur) SDL_DestroyTexture(g.blur);
+    }
+    for (auto& p : gProfiles)
+        if (p.avatar) SDL_DestroyTexture(p.avatar);
+    for (auto& t : gTextCache) SDL_DestroyTexture(t.second.tex);
+    for (auto& t : gGlyphs)
+        if (t.second) SDL_DestroyTexture(t.second);
+    for (auto& f : gFonts)
+        if (f.second) TTF_CloseFont(f.second);
+    if (gExtFont) TTF_CloseFont(gExtFont);
+    if (gGlow) SDL_DestroyTexture(gGlow);
+    if (gRen) SDL_DestroyRenderer(gRen);
+    if (gWindow) SDL_DestroyWindow(gWindow);
+    Mix_Quit();
+    TTF_Quit();
+    IMG_Quit();
+    SDL_Quit();
+
+    if (curlOk) curl_global_cleanup();
+    if (sockets) socketExit();
+    if (pdm) pdmqryExit();
+    accountExit();
+    nsExit();
+    nifmExit();
+    psmExit();
+    plExit();
+    romfsExit();
+    return 0;
+}
