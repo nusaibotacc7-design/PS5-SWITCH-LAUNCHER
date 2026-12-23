@@ -2559,14 +2559,42 @@ static std::string jsonEscape(const std::string& s) {
     return o;
 }
 
+static const char* DISCORD_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+static const std::string& discordSuperProps() {
+    static std::string cached;
+    if (cached.empty()) {
+        const std::string props =
+            std::string("{\"os\":\"Windows\",\"browser\":\"Chrome\",\"device\":\"\",\"system_locale\":\"pt-BR\",")
+            + "\"browser_user_agent\":\"" + DISCORD_UA + "\","
+            + "\"browser_version\":\"131.0.0.0\",\"os_version\":\"10\","
+            + "\"referrer\":\"\",\"referring_domain\":\"\","
+            + "\"referrer_current\":\"\",\"referring_domain_current\":\"\","
+            + "\"release_channel\":\"stable\",\"client_build_number\":346580,"
+            + "\"client_event_source\":null}";
+        cached = b64Encode((const uint8_t*)props.data(), props.size(), false, true);
+    }
+    return cached;
+}
+
 static long discordHttp(const std::string& method, const std::string& url, const std::string& token,
-                        const std::string& jsonBody, std::string& out, SDL_atomic_t* cancel) {
+                        const std::string& jsonBody, std::string& out, SDL_atomic_t* cancel,
+                        const std::string& fingerprint = "") {
     out.clear();
     CURL* c = curl_easy_init();
     if (!c) return 0;
     curl_slist* h = nullptr;
     if (!token.empty()) h = curl_slist_append(h, ("Authorization: " + token).c_str());
-    h = curl_slist_append(h, "Accept: application/json");
+    if (!fingerprint.empty()) h = curl_slist_append(h, ("X-Fingerprint: " + fingerprint).c_str());
+    h = curl_slist_append(h, "Accept: */*");
+    h = curl_slist_append(h, "Accept-Language: pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7");
+    h = curl_slist_append(h, "Origin: https://discord.com");
+    h = curl_slist_append(h, "Referer: https://discord.com/login");
+    h = curl_slist_append(h, "X-Discord-Locale: pt-BR");
+    h = curl_slist_append(h, ("X-Super-Properties: " + discordSuperProps()).c_str());
+    h = curl_slist_append(h, "Sec-Fetch-Dest: empty");
+    h = curl_slist_append(h, "Sec-Fetch-Mode: cors");
+    h = curl_slist_append(h, "Sec-Fetch-Site: same-origin");
     if (!jsonBody.empty()) h = curl_slist_append(h, "Content-Type: application/json");
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, h);
@@ -2576,7 +2604,7 @@ static long discordHttp(const std::string& method, const std::string& url, const
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 6L);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 15L);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(c, CURLOPT_USERAGENT, "Mozilla/5.0 (Nintendo Switch; PS5Launcher/2.0)");
+    curl_easy_setopt(c, CURLOPT_USERAGENT, DISCORD_UA);
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, cancelCb);
     curl_easy_setopt(c, CURLOPT_XFERINFODATA, cancel);
@@ -2633,7 +2661,7 @@ struct CurlWs {
                         + "Origin: " + origin + "\r\n"
                         + "Sec-WebSocket-Key: " + wsKey + "\r\n"
                         + "Sec-WebSocket-Version: 13\r\n"
-                        + "User-Agent: Mozilla/5.0\r\n\r\n";
+                        + "User-Agent: " + DISCORD_UA + "\r\n\r\n";
         if (!sendAll((const uint8_t*)req.data(), req.size(), cancel)) { close(); return false; }
 
         std::string hdr;
@@ -2823,6 +2851,19 @@ struct Discord {
         rsa.generate();
         if (SDL_AtomicGet(&d->authCancel)) { SDL_AtomicSet(&d->authDone, 1); return 0; }
 
+        d->setAuthStatus("Preparando sessão segura do Discord...");
+        std::string sessionFp;
+        {
+            std::string expBody;
+            if (discordHttp("GET", "https://discord.com/api/v9/experiments", "", "", expBody, &d->authCancel) == 200) {
+                const char* ep = expBody.c_str();
+                JVal exp = jsonParse(ep);
+                const JVal* fpv = exp.get("fingerprint");
+                if (fpv && !fpv->str.empty() && fpv->str != "null") sessionFp = fpv->str;
+            }
+        }
+        if (SDL_AtomicGet(&d->authCancel)) { SDL_AtomicSet(&d->authDone, 1); return 0; }
+
         d->setAuthStatus("Conectando ao servidor do Discord...");
         CurlWs ws;
         if (!ws.connect("remote-auth-gateway.discord.gg", "/?v=2", "https://discord.com", &d->authCancel)) {
@@ -2901,7 +2942,7 @@ struct Discord {
                 d->setAuthStatus("Finalizando login no Switch...");
                 std::string body;
                 long code = discordHttp("POST", "https://discord.com/api/v9/users/@me/remote-auth/login",
-                                        "", "{\"ticket\":\"" + jsonEscape(tk->str) + "\"}", body, &d->authCancel);
+                                        "", "{\"ticket\":\"" + jsonEscape(tk->str) + "\"}", body, &d->authCancel, sessionFp);
                 const char* jp = body.c_str();
                 JVal res = jsonParse(jp);
                 const JVal* encTok = res.get("encrypted_token");
@@ -2914,8 +2955,23 @@ struct Discord {
                     d->shAuthOk = true;
                     d->shStatus = "Login aprovado! Carregando Discord...";
                     SDL_UnlockMutex(d->mtx);
+                } else if (code == 200 && encTok) {
+                    d->setAuthStatus("Erro ao descriptografar token RSA. Pressione A");
                 } else {
-                    d->setAuthStatus(format("Erro ao trocar ticket (HTTP %ld)", code));
+                    const JVal* cap = res.get("captcha_key");
+                    const JVal* msgV = res.get("message");
+                    const JVal* codV = res.get("code");
+                    if (cap || body.find("captcha-required") != std::string::npos || body.find("captcha_sitekey") != std::string::npos) {
+                        d->setAuthStatus("Discord pediu CAPTCHA neste QR. Tente A (novo QR) ou Y (token).");
+                    } else if (msgV && !msgV->str.empty()) {
+                        std::string extra = (codV && !codV->str.empty()) ? (" #" + codV->str) : "";
+                        d->setAuthStatus(format("HTTP %ld%s: %s", code, extra.c_str(), msgV->str.c_str()));
+                    } else if (!body.empty()) {
+                        std::string snip = body.substr(0, std::min<size_t>(96, body.size()));
+                        d->setAuthStatus(format("HTTP %ld: %s", code, snip.c_str()));
+                    } else {
+                        d->setAuthStatus(format("Erro ao trocar ticket (HTTP %ld)", code));
+                    }
                 }
                 break;
             } else if (op == "cancel") {
@@ -5194,15 +5250,29 @@ static void renderOverlays() {
             }
 
             float rx = card.x + 394, rw = 498;
-            fillRounded({rx, card.y + 132, rw, 128}, 14, rgba(255, 255, 255, 12));
+            fillRounded({rx, card.y + 132, rw, 140}, 14, rgba(255, 255, 255, 12));
             SDL_Color dotCol = gDiscord.authRunning ? rgba(88, 101, 242, 255) : rgba(250, 168, 26, 255);
             fillCircle(rx + 28, card.y + 168, 7, dotCol);
             drawText("Login por QR Code (Remote Auth v2)", rx + 46, card.y + 156, 20, WHITE, 0, true, false);
-            drawText(ellipsize(gDiscord.status, 18, false, (int)rw - 44), rx + 24, card.y + 196, 18, rgba(215, 222, 242, 240), 0, false, false);
+            {
+                const int maxW = (int)rw - 48;
+                const std::string& st = gDiscord.status;
+                if (textWidth(st, 17) <= maxW) {
+                    drawText(st, rx + 24, card.y + 196, 17, rgba(215, 222, 242, 240), 0, false, false);
+                } else {
+                    size_t split = st.size() / 2;
+                    while (split > 0 && st[split] != ' ') split--;
+                    if (split == 0) split = std::min<size_t>(44, st.size());
+                    std::string l1 = st.substr(0, split);
+                    std::string l2 = st.substr(split + (split < st.size() && st[split] == ' ' ? 1 : 0));
+                    drawText(ellipsize(l1, 17, false, maxW), rx + 24, card.y + 192, 17, rgba(215, 222, 242, 240), 0, false, false);
+                    drawText(ellipsize(l2, 17, false, maxW), rx + 24, card.y + 220, 17, rgba(215, 222, 242, 240), 0, false, false);
+                }
+            }
 
-            drawText("1. Abra o Discord no seu celular", rx, card.y + 292, 18, rgba(220, 226, 242, 235), 0, false, false);
-            drawText("2. Perfil > Configurações > Ler código QR", rx, card.y + 324, 18, rgba(220, 226, 242, 235), 0, false, false);
-            drawText("3. Confirme o login para usar o Discord no Switch", rx, card.y + 356, 18, rgba(220, 226, 242, 235), 0, false, false);
+            drawText("1. Abra o Discord no seu celular", rx, card.y + 298, 18, rgba(220, 226, 242, 235), 0, false, false);
+            drawText("2. Perfil > Configurações > Ler código QR", rx, card.y + 330, 18, rgba(220, 226, 242, 235), 0, false, false);
+            drawText("3. Confirme o login para usar o Discord no Switch", rx, card.y + 362, 18, rgba(220, 226, 242, 235), 0, false, false);
             drawText("Opcional: pressione Y para entrar com token.", rx, card.y + 404, 16, rgba(168, 178, 205, 220), 0, false, false);
             drawHints({{GLYPH_A, "Novo QR"}, {GLYPH_Y, "Inserir token"}, {GLYPH_B, "Fechar"}});
         } else {
