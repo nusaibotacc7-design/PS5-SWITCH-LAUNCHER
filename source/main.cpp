@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <dirent.h>
 #include <unistd.h>
 
@@ -54,6 +55,8 @@ static bool          gNifmOk = false;
 static bool          gPdmOk = false;
 static bool          gNsOk = false;
 static bool          gAccOk = false;
+static bool          gSetSysOk = false;
+static bool          gLblOk = false;
 static u32           gPlayTimeGen = 0;
 static u32           gBatteryNext = 0;
 static u32           gBatteryVal = 100;
@@ -420,6 +423,7 @@ struct Audio {
     bool ok = false;
     bool sfxOn = true;
     bool musicOn = true;
+    int volumePct = 100;
     int rate = 48000;
     int channels = 2;
     Mix_Chunk* chunk[SFX_COUNT] = {};
@@ -601,7 +605,19 @@ struct Audio {
             synthAmbient();
             ambient = Mix_QuickLoad_RAW((Uint8*)ambientPcm.data(), (Uint32)(ambientPcm.size() * sizeof(Sint16)));
         }
+        setVolumePct(volumePct);
         setMusic(musicOn);
+    }
+
+    void setVolumePct(int pct) {
+        volumePct = std::max(0, std::min(100, pct));
+        if (!ok) return;
+        int musVol = (MIX_MAX_VOLUME * volumePct) / 300;
+        int ambVol = (MIX_MAX_VOLUME * volumePct) / 200;
+        int sfxVol = (MIX_MAX_VOLUME * volumePct) / 100;
+        Mix_VolumeMusic(musVol);
+        Mix_Volume(0, ambVol);
+        for (int ch = 1; ch < 8; ch++) Mix_Volume(ch, sfxVol);
     }
 
     void setMusic(bool on) {
@@ -611,16 +627,19 @@ struct Audio {
             Mix_HaltMusic();
             Mix_HaltChannel(0);
         } else if (music) {
-            Mix_VolumeMusic(MIX_MAX_VOLUME / 3);
+            Mix_VolumeMusic((MIX_MAX_VOLUME * volumePct) / 300);
             Mix_FadeInMusic(music, -1, 1500);
         } else if (ambient) {
-            Mix_Volume(0, MIX_MAX_VOLUME / 2);
+            Mix_Volume(0, (MIX_MAX_VOLUME * volumePct) / 200);
             Mix_FadeInChannel(0, ambient, -1, 1500);
         }
     }
 
     void play(Sfx s) {
-        if (ok && sfxOn && chunk[s]) Mix_PlayChannel(-1, chunk[s], 0);
+        if (ok && sfxOn && chunk[s]) {
+            int ch = Mix_PlayChannel(-1, chunk[s], 0);
+            if (ch >= 1) Mix_Volume(ch, (MIX_MAX_VOLUME * volumePct) / 100);
+        }
     }
 
     void shutdown() {
@@ -957,14 +976,21 @@ static void addRecent(const std::string& key) {
 static void saveConfig() {
     FILE* f = fopen(BASE_DIR "/config.txt", "w");
     if (!f) return;
-    fprintf(f, "%d %d %d %d\n", gAudio.sfxOn ? 1 : 0, gAudio.musicOn ? 1 : 0, gTheme, gColor);
+    fprintf(f, "%d %d %d %d %d\n", gAudio.sfxOn ? 1 : 0, gAudio.musicOn ? 1 : 0, gTheme, gColor, gAudio.volumePct);
     fclose(f);
 }
 static void loadConfig() {
     FILE* f = fopen(BASE_DIR "/config.txt", "r");
     if (!f) return;
-    int a = 1, b = 1, t = 0, c = 0;
-    if (fscanf(f, "%d %d %d %d", &a, &b, &t, &c) >= 2) { gColor = c >= 0 && c < 3 ? c : 0; gAudio.sfxOn = a; gAudio.musicOn = b; gTheme = t == 1; }
+    int a = 1, b = 1, t = 0, c = 0, v = 100;
+    int got = fscanf(f, "%d %d %d %d %d", &a, &b, &t, &c, &v);
+    if (got >= 2) {
+        gColor = c >= 0 && c < 3 ? c : 0;
+        gAudio.sfxOn = a;
+        gAudio.musicOn = b;
+        gTheme = t == 1;
+        if (got >= 5) gAudio.volumePct = std::max(0, std::min(100, v));
+    }
     fclose(f);
 }
 
@@ -1785,6 +1811,22 @@ static void iconSmallPad(float x, float y, SDL_Color c) {
     SDL_Color d = rgba(18, 20, 32, c.a);
     fillCircle(x - 6, y, 2.0f, d);
     fillCircle(x + 6, y, 2.0f, d);
+}
+
+static void iconBluetooth(float x, float y, SDL_Color c) {
+    line(x, y - 10, x, y + 10, 2.0f, c);
+    line(x, y - 10, x + 7, y - 4, 2.0f, c);
+    line(x + 7, y - 4, x - 6, y + 5, 2.0f, c);
+    line(x, y + 10, x + 7, y + 4, 2.0f, c);
+    line(x + 7, y + 4, x - 6, y - 5, 2.0f, c);
+}
+
+static void iconTrash(float x, float y, SDL_Color c) {
+    line(x - 8, y - 6, x + 8, y - 6, 2.0f, c);
+    line(x - 3, y - 9, x + 3, y - 9, 2.0f, c);
+    strokeRounded({x - 6.5f, y - 5, 13, 14}, 2.0f, 1.9f, c);
+    line(x - 2, y - 2, x - 2, y + 6, 1.5f, c);
+    line(x + 2, y - 2, x + 2, y + 6, 1.5f, c);
 }
 
 // ============================================================================
@@ -3341,20 +3383,38 @@ static Discord gDiscord;
 enum Screen { SCR_PROFILES, SCR_HOME };
 enum Focus { FOCUS_TOP, FOCUS_GAMES, FOCUS_BUTTONS, FOCUS_CARDS };
 enum Action {
-    ACT_NONE, ACT_CLOSE, ACT_PLAY, ACT_SFX, ACT_MUSIC, ACT_CLEAR_CACHE, ACT_PROFILES, ACT_EXIT, ACT_SLEEP, ACT_SHUTDOWN,
+    ACT_NONE, ACT_CLOSE, ACT_BACK_SET, ACT_PLAY, ACT_SFX, ACT_MUSIC, ACT_CLEAR_CACHE, ACT_PROFILES, ACT_EXIT, ACT_SLEEP, ACT_SHUTDOWN,
     ACT_COVER, ACT_BACKGROUND, ACT_SRC_SGDB, ACT_SRC_LOCAL, ACT_RESTORE_ART, ACT_MOVE_TAB, ACT_MOVE_FIRST, ACT_RENAME,
-    ACT_HIDE, ACT_UNHIDE_ALL, ACT_KEY, ACT_BRIGHTNESS, ACT_CONTROLLERS, ACT_NET, ACT_MII, ACT_NEWUSER, ACT_POWER, ACT_THEME, ACT_COLOR, ACT_LOGO,
-    ACT_DISCORD
+    ACT_HIDE, ACT_UNHIDE_ALL, ACT_KEY, ACT_BRIGHTNESS, ACT_AUTOBRIGHT, ACT_VOLUME, ACT_VIBRATION, ACT_SLEEP_HH, ACT_SLEEP_TV,
+    ACT_SYS_THEME, ACT_CONTROLLERS, ACT_NET, ACT_AIRPLANE, ACT_WIFI_MANUAL, ACT_WIFI_APPLET, ACT_BT_TOGGLE, ACT_BT_PROBE,
+    ACT_MII, ACT_NEWUSER, ACT_USER_DETAIL, ACT_USER_USE, ACT_USER_NICK, ACT_USER_ICON,
+    ACT_POWER, ACT_REBOOT, ACT_REBOOT_ASK, ACT_PAYLOAD, ACT_PAYLOAD_ASK, ACT_SHUTDOWN_ASK,
+    ACT_THEME, ACT_COLOR, ACT_LOGO, ACT_DISCORD,
+    ACT_SET_MAIN, ACT_SET_NET, ACT_SET_BT, ACT_SET_DATA, ACT_SET_DATA_APP, ACT_APP_DEL_ASK, ACT_APP_DEL_DO,
+    ACT_SAVE_DEL_ASK1, ACT_SAVE_DEL_ASK2, ACT_SAVE_DEL_DO,
+    ACT_SET_DISPLAY, ACT_SET_USERS, ACT_SET_SYS, ACT_SET_LAUNCHER
 };
 
-struct MenuItem { std::string label; Action action; int arg = 0; };
+enum SettingsPage {
+    SET_NONE = 0, SET_MAIN, SET_NET, SET_BT, SET_DATA, SET_DATA_APP,
+    SET_DISPLAY, SET_USERS, SET_USER_DETAIL, SET_SYS, SET_LAUNCHER
+};
+
+struct MenuItem {
+    std::string label;
+    Action action;
+    int arg = 0;
+    int slider = -1; // 0..100 quando for barra deslizante
+};
 struct Menu {
     bool open = false;
     bool full = false;
+    SettingsPage page = SET_NONE;
     std::string title;
     std::vector<std::string> info;
     std::vector<MenuItem> items;
     int sel = 0;
+    int targetIdx = -1; // indice de jogo/perfil em submenus
 };
 
 struct App {
@@ -3466,41 +3526,321 @@ static void refreshView() {
 static void openMenu(const std::string& title, const std::vector<std::string>& info, const std::vector<MenuItem>& items) {
     app.menu.open = true;
     app.menu.full = false;
+    app.menu.page = SET_NONE;
     app.menu.title = title;
     app.menu.info = info;
     app.menu.items = items;
     app.menu.sel = 0;
 }
 
-static void openPowerMenu() {
-    openMenu("Energia", {}, {{"Modo de repouso", ACT_SLEEP}, {"Desligar o console", ACT_SHUTDOWN}, {"Fechar o launcher", ACT_EXIT}, {"Cancelar", ACT_CLOSE}});
-}
-
-static void openSettings() {
-    openMenu("Configurações", {},
-             {{gAudio.sfxOn ? "Efeitos sonoros: Ligados" : "Efeitos sonoros: Desligados", ACT_SFX},
-              {gAudio.musicOn ? "Música ambiente: Ligada" : "Música ambiente: Desligada", ACT_MUSIC},
-              {gTheme ? "Tema: PS4" : "Tema: PS5", ACT_THEME},
-              {"Brilho da tela", ACT_BRIGHTNESS},
-              {"Controles", ACT_CONTROLLERS},
-              {"Status da rede", ACT_NET},
-              {gDiscord.connected ? ("Discord: @" + gDiscord.username) : "Discord (QR / Conectar)", ACT_DISCORD},
-              {"Editar Miis", ACT_MII},
-              {"Adicionar usuário", ACT_NEWUSER},
-              {"Energia", ACT_POWER},
-              {sgdbKey().empty() ? "Chave do SteamGridDB: não definida" : "Chave do SteamGridDB: definida", ACT_KEY},
-              {"Mostrar itens ocultos", ACT_UNHIDE_ALL},
-              {"Limpar cache de wallpapers", ACT_CLEAR_CACHE},
-              {"Trocar de usuário", ACT_PROFILES},
-              {"Fechar o launcher", ACT_EXIT},
-              {"Voltar", ACT_CLOSE}});
-    if (gTheme) {
-        const char* n[3] = {"Cor do fundo: Azul", "Cor do fundo: Vermelho", "Cor do fundo: Roxo"};
-        app.menu.items.insert(app.menu.items.begin() + 3, {n[gColor], ACT_COLOR});
-    }
+static void openFullMenu(SettingsPage page, const std::string& title, const std::vector<std::string>& info, const std::vector<MenuItem>& items, int sel = 0) {
+    app.menu.open = true;
     app.menu.full = true;
+    app.menu.page = page;
+    app.menu.title = title;
+    app.menu.info = info;
+    app.menu.items = items;
+    app.menu.sel = std::max(0, std::min(sel, std::max(0, (int)items.size() - 1)));
     app.settingsAnim = 0.0f;
     app.settingsEnter = 0.0f;
+}
+
+static std::string formatBytes(s64 bytes) {
+    if (bytes < 0) return "—";
+    double b = (double)bytes;
+    if (b >= 1024.0 * 1024.0 * 1024.0) return format("%.1f GB", b / (1024.0 * 1024.0 * 1024.0));
+    if (b >= 1024.0 * 1024.0) return format("%.1f MB", b / (1024.0 * 1024.0));
+    if (b >= 1024.0) return format("%.0f KB", b / 1024.0);
+    return format("%lld B", (long long)bytes);
+}
+
+static std::string formatIp(u32 ip) {
+    return format("%u.%u.%u.%u", ip & 0xFF, (ip >> 8) & 0xFF, (ip >> 16) & 0xFF, (ip >> 24) & 0xFF);
+}
+
+static s64 queryAppSize(u64 appId) {
+    if (!gNsOk || appId == 0 || (appId >> 56) == 0xFF) return -1;
+    NsApplicationOccupiedSize occ;
+    std::memset(&occ, 0, sizeof(occ));
+    if (R_FAILED(nsCalculateApplicationOccupiedSize(appId, &occ))) return -1;
+    // Layout Horizon OS (0x80 bytes = 4 x 0x20: storageId + pad + app_size + patch_size + aoc_size)
+    const u8* raw = (const u8*)&occ;
+    s64 total = 0;
+    const size_t nEnt = sizeof(occ) / 0x20;
+    for (size_t i = 0; i < nEnt && i < 4; i++) {
+        u64 a = 0, p = 0, c = 0;
+        std::memcpy(&a, raw + i * 0x20 + 0x08, 8);
+        std::memcpy(&p, raw + i * 0x20 + 0x10, 8);
+        std::memcpy(&c, raw + i * 0x20 + 0x18, 8);
+        total += (s64)(a + p + c);
+    }
+    return total;
+}
+
+static std::string queryFirmwareStr() {
+    if (!gSetSysOk) return "Indisponível (serviço setsys)";
+    SetSysFirmwareVersion fw;
+    std::memset(&fw, 0, sizeof(fw));
+    if (R_FAILED(setsysGetFirmwareVersion(&fw))) return "Erro ao ler firmware";
+    return std::string(fw.display_version);
+}
+
+static std::string querySerialStr() {
+    if (!gSetSysOk) return "Indisponível";
+    SetSysSerialNumber sn;
+    std::memset(&sn, 0, sizeof(sn));
+    if (R_FAILED(setsysGetSerialNumber(&sn))) return "Bloqueado / erro";
+    return sn.number[0] ? std::string(sn.number) : "Oculto (Exosphère/Incognito)";
+}
+
+static std::string queryAmsStr() {
+    if (R_FAILED(splInitialize())) return "OFW / sem acesso ao SPL";
+    u64 v = 0;
+    std::string out = "OFW (sem Atmosphère)";
+    if (R_SUCCEEDED(splGetConfig((SplConfigItem)65000, &v))) {
+        u32 ver = (u32)((v >> 16) & 0xFFFFFF);
+        out = format("Atmosphère %u.%u.%u", (ver >> 16) & 0xFF, (ver >> 8) & 0xFF, ver & 0xFF);
+    }
+    splExit();
+    return out;
+}
+
+static void openPowerMenu() {
+    openMenu("Energia", {}, {
+        {"Modo de repouso", ACT_SLEEP},
+        {"Reiniciar o console", ACT_REBOOT_ASK},
+        {"Reiniciar para Payload / Hekate", ACT_PAYLOAD_ASK},
+        {"Desligar o console", ACT_SHUTDOWN_ASK},
+        {"Fechar o launcher", ACT_EXIT},
+        {"Cancelar", ACT_CLOSE}
+    });
+}
+
+static void openSettings(int sel = 0) {
+    openFullMenu(SET_MAIN, "Configurações", {}, {
+        {"Rede e Internet", ACT_SET_NET},
+        {"Bluetooth", ACT_SET_BT},
+        {"Gerenciamento de Dados", ACT_SET_DATA},
+        {"Controles e Sensores", ACT_CONTROLLERS},
+        {"Tela e Som", ACT_SET_DISPLAY},
+        {"Usuários e Miis", ACT_SET_USERS},
+        {gDiscord.connected ? ("Discord (@" + gDiscord.username + ")") : "Discord (QR / Conectar)", ACT_DISCORD},
+        {"Sistema e Energia", ACT_SET_SYS},
+        {"Personalização do Launcher", ACT_SET_LAUNCHER},
+        {"Voltar", ACT_CLOSE}
+    }, sel);
+}
+
+static void openNetSettings(int sel = 0) {
+    std::string connStr = "Status: Desconectado";
+    std::string ipStr = "IP local: —";
+    std::string ssidStr = "Rede atual: —";
+    bool wirelessOn = true;
+
+    if (gNifmOk) {
+        bool wl = true;
+        if (R_SUCCEEDED(nifmIsWirelessCommunicationEnabled(&wl))) wirelessOn = wl;
+        NifmInternetConnectionType type;
+        NifmInternetConnectionStatus st;
+        u32 bars = 0;
+        if (R_SUCCEEDED(nifmGetInternetConnectionStatus(&type, &bars, &st)) && st == NifmInternetConnectionStatus_Connected) {
+            connStr = (type == NifmInternetConnectionType_WiFi)
+                ? format("Status: Wi-Fi conectado (sinal %u/3)", bars)
+                : "Status: Conectado por cabo (Ethernet)";
+        }
+        u32 ip = 0;
+        if (R_SUCCEEDED(nifmGetCurrentIpAddress(&ip)) && ip != 0)
+            ipStr = "IP local: " + formatIp(ip);
+        NifmNetworkProfileData prof;
+        std::memset(&prof, 0, sizeof(prof));
+        if (R_SUCCEEDED(nifmGetCurrentNetworkProfile(&prof))) {
+            if (prof.wireless_setting_data.ssid[0])
+                ssidStr = std::string("Rede atual: ") + std::string((const char*)prof.wireless_setting_data.ssid, strnlen((const char*)prof.wireless_setting_data.ssid, sizeof(prof.wireless_setting_data.ssid)));
+            else if (prof.network_name[0])
+                ssidStr = std::string("Rede atual: ") + std::string((const char*)prof.network_name, strnlen((const char*)prof.network_name, sizeof(prof.network_name)));
+        }
+    } else if (gSetSysOk) {
+        setsysGetWirelessLanEnableFlag(&wirelessOn);
+    }
+
+    openFullMenu(SET_NET, "Rede e Internet", {
+        connStr,
+        ssidStr + "   |   " + ipStr,
+        wirelessOn ? "Rádio Wi-Fi: Ligado (Modo Avião: OFF)" : "Rádio Wi-Fi: Desligado (Modo Avião: ON)"
+    }, {
+        {wirelessOn ? "Modo Avião: Desligado" : "Modo Avião: Ligado", ACT_AIRPLANE},
+        {"Assistente Wi-Fi do sistema (Escanear redes)", ACT_WIFI_APPLET},
+        {"Conectar Wi-Fi manual (SSID e senha)", ACT_WIFI_MANUAL},
+        {"Atualizar status da rede", ACT_SET_NET},
+        {"Voltar", ACT_BACK_SET}
+    }, sel);
+}
+
+static void openBtSettings(int sel = 0) {
+    bool btOn = true;
+    std::string flagInfo = "Bluetooth: status indisponível";
+    if (gSetSysOk && R_SUCCEEDED(setsysGetBluetoothEnableFlag(&btOn)))
+        flagInfo = btOn ? "Bluetooth do sistema: Ativado" : "Bluetooth do sistema: Desativado";
+    openFullMenu(SET_BT, "Bluetooth", {
+        flagInfo,
+        "Pareamento de áudio Bluetooth exige privilégio btm:sys (qlaunch)."
+    }, {
+        {btOn ? "Desativar Bluetooth" : "Ativar Bluetooth", ACT_BT_TOGGLE},
+        {"Verificar serviços Bluetooth (btm / btdrv)", ACT_BT_PROBE},
+        {"Abrir gerenciamento de Controles sem fio", ACT_CONTROLLERS},
+        {"Voltar", ACT_BACK_SET}
+    }, sel);
+}
+
+static void openDataSettings(int sel = 0) {
+    s64 nandFree = -1, nandTot = -1, sdFree = -1, sdTot = -1;
+    if (gNsOk) {
+        nsGetFreeSpaceSize(NcmStorageId_BuiltInUser, &nandFree);
+        nsGetTotalSpaceSize(NcmStorageId_BuiltInUser, &nandTot);
+        nsGetFreeSpaceSize(NcmStorageId_SdCard, &sdFree);
+        nsGetTotalSpaceSize(NcmStorageId_SdCard, &sdTot);
+    }
+    if (sdTot <= 0) {
+        struct statvfs st;
+        if (statvfs("sdmc:/", &st) == 0) {
+            sdTot = (s64)st.f_blocks * (s64)st.f_frsize;
+            sdFree = (s64)st.f_bavail * (s64)st.f_frsize;
+        }
+    }
+    std::vector<MenuItem> items;
+    for (size_t i = 0; i < gItems.size(); i++) {
+        if (gItems[i].kind != K_GAME) continue;
+        s64 sz = queryAppSize(gItems[i].id);
+        std::string lbl = ellipsize(gItems[i].name, 20, false, 520);
+        if (sz >= 0) lbl += "  (" + formatBytes(sz) + ")";
+        items.push_back({lbl, ACT_SET_DATA_APP, (int)i});
+    }
+    items.push_back({"Limpar cache de wallpapers do launcher", ACT_CLEAR_CACHE});
+    items.push_back({"Voltar", ACT_BACK_SET});
+
+    openFullMenu(SET_DATA, "Gerenciamento de Dados", {
+        "NAND: " + formatBytes(nandFree) + " livres de " + formatBytes(nandTot),
+        "Cartão SD: " + formatBytes(sdFree) + " livres de " + formatBytes(sdTot)
+    }, items, sel);
+}
+
+static void openDataAppSettings(int idx) {
+    if (idx < 0 || idx >= (int)gItems.size()) { openDataSettings(); return; }
+    const Item& it = gItems[idx];
+    s64 sz = queryAppSize(it.id);
+    app.menu.targetIdx = idx;
+    openFullMenu(SET_DATA_APP, ellipsize(it.name, 24, true, 760), {
+        format("Title ID: %016llX   |   Tamanho: %s", (unsigned long long)it.id, formatBytes(sz).c_str()),
+        "Atenção: apagar software ou saves é irreversível."
+    }, {
+        {"Desinstalar / Apagar software", ACT_APP_DEL_ASK, idx},
+        {"Apagar dados salvos (Saves)", ACT_SAVE_DEL_ASK1, idx},
+        {"Voltar", ACT_SET_DATA}
+    }, 0);
+}
+
+static void openDisplaySettings(int sel = 0) {
+    int brightPct = 50;
+    bool autoB = false;
+    if (gLblOk) {
+        float b = 0.5f;
+        if (R_SUCCEEDED(lblGetCurrentBrightnessSetting(&b))) brightPct = (int)(clampf(b, 0.0f, 1.0f) * 100.0f + 0.5f);
+        lblIsAutoBrightnessControlEnabled(&autoB);
+    }
+    int vibPct = 100;
+    const char* hhPlans[6] = {"1 min", "3 min", "5 min", "10 min", "30 min", "Nunca"};
+    const char* tvPlans[6] = {"1 hora", "2 horas", "3 horas", "6 horas", "12 horas", "Nunca"};
+    int hhIdx = 2, tvIdx = 0;
+    ColorSetId sysTheme = ColorSetId_Dark;
+    if (gSetSysOk) {
+        float vv = 1.0f;
+        if (R_SUCCEEDED(setsysGetVibrationMasterVolume(&vv))) vibPct = (int)(clampf(vv, 0.0f, 1.0f) * 100.0f + 0.5f);
+        SetSysSleepSettings sl;
+        std::memset(&sl, 0, sizeof(sl));
+        if (R_SUCCEEDED(setsysGetSleepSettings(&sl))) {
+            hhIdx = std::max(0, std::min(5, (int)sl.handheld_sleep_plan));
+            tvIdx = std::max(0, std::min(5, (int)sl.console_sleep_plan));
+        }
+        setsysGetColorSetId(&sysTheme);
+    }
+
+    openFullMenu(SET_DISPLAY, "Tela e Som", {
+        "Use ← / → nas barras para ajustar brilho, volume e vibração."
+    }, {
+        {format("Brilho da tela: %d%%", brightPct), ACT_BRIGHTNESS, 0, brightPct},
+        {autoB ? "Brilho automático: Ligado" : "Brilho automático: Desligado", ACT_AUTOBRIGHT},
+        {format("Volume do launcher: %d%%", gAudio.volumePct), ACT_VOLUME, 0, gAudio.volumePct},
+        {gAudio.sfxOn ? "Efeitos sonoros: Ligados" : "Efeitos sonoros: Desligados", ACT_SFX},
+        {gAudio.musicOn ? "Música ambiente: Ligada" : "Música ambiente: Desligada", ACT_MUSIC},
+        {format("Vibração dos controles: %d%%", vibPct), ACT_VIBRATION, 0, vibPct},
+        {std::string("Suspensão (Portátil): ") + hhPlans[hhIdx], ACT_SLEEP_HH},
+        {std::string("Suspensão (TV): ") + tvPlans[tvIdx], ACT_SLEEP_TV},
+        {sysTheme == ColorSetId_Light ? "Tema do sistema (Switch): Claro" : "Tema do sistema (Switch): Escuro", ACT_SYS_THEME},
+        {"Voltar", ACT_BACK_SET}
+    }, sel);
+}
+
+static void openUsersSettings(int sel = 0) {
+    std::vector<MenuItem> items;
+    for (size_t i = 0; i < gProfiles.size(); i++) {
+        std::string lbl = gProfiles[i].name;
+        if ((int)i == app.activeProfile) lbl += "  (Ativo)";
+        items.push_back({lbl, ACT_USER_DETAIL, (int)i});
+    }
+    items.push_back({"Criar novo usuário", ACT_NEWUSER});
+    items.push_back({"Editar Miis", ACT_MII});
+    items.push_back({"Ir para tela de seleção de perfis", ACT_PROFILES});
+    items.push_back({"Voltar", ACT_BACK_SET});
+    openFullMenu(SET_USERS, "Usuários e Miis", {
+        format("Perfis encontrados no console: %d", (int)gProfiles.size())
+    }, items, sel);
+}
+
+static void openUserDetail(int idx) {
+    if (idx < 0 || idx >= (int)gProfiles.size()) { openUsersSettings(); return; }
+    app.menu.targetIdx = idx;
+    openFullMenu(SET_USER_DETAIL, gProfiles[idx].name, {
+        idx == app.activeProfile ? "Este é o perfil ativo no launcher." : "Perfil disponível neste console."
+    }, {
+        {"Usar este perfil agora", ACT_USER_USE, idx},
+        {"Editar apelido do usuário", ACT_USER_NICK, idx},
+        {"Editar avatar do usuário", ACT_USER_ICON, idx},
+        {"Voltar", ACT_SET_USERS}
+    }, 0);
+}
+
+static void openSysSettings(int sel = 0) {
+    std::string payloadFound = (access("sdmc:/atmosphere/reboot_payload.bin", F_OK) == 0 ||
+                                access("sdmc:/bootloader/update.bin", F_OK) == 0)
+        ? "Payload encontrado no SD (reboot_payload.bin / Hekate)"
+        : "Nenhum payload extra encontrado (reboot padrão)";
+    openFullMenu(SET_SYS, "Sistema e Energia", {
+        "Firmware: " + queryFirmwareStr() + "   |   " + queryAmsStr(),
+        "Série: " + querySerialStr(),
+        payloadFound
+    }, {
+        {"Modo de repouso", ACT_SLEEP},
+        {"Reiniciar o console", ACT_REBOOT_ASK},
+        {"Reiniciar para Payload / Hekate", ACT_PAYLOAD_ASK},
+        {"Desligar o console", ACT_SHUTDOWN_ASK},
+        {"Voltar", ACT_BACK_SET}
+    }, sel);
+}
+
+static void openLauncherSettings(int sel = 0) {
+    std::vector<MenuItem> items = {
+        {gTheme ? "Tema do launcher: PS4" : "Tema do launcher: PS5", ACT_THEME},
+        {sgdbKey().empty() ? "Chave do SteamGridDB: não definida" : "Chave do SteamGridDB: definida", ACT_KEY},
+        {"Mostrar itens ocultos", ACT_UNHIDE_ALL},
+        {"Limpar cache de wallpapers", ACT_CLEAR_CACHE},
+        {"Fechar o launcher", ACT_EXIT},
+        {"Voltar", ACT_BACK_SET}
+    };
+    if (gTheme) {
+        const char* n[3] = {"Cor do fundo PS4: Azul", "Cor do fundo PS4: Vermelho", "Cor do fundo PS4: Roxo"};
+        items.insert(items.begin() + 1, {n[gColor], ACT_COLOR});
+    }
+    openFullMenu(SET_LAUNCHER, "Personalização do Launcher", {}, items, sel);
 }
 
 static void openOptions() {
@@ -3965,20 +4305,91 @@ static void runAction(Action a, int arg) {
     app.menu.open = false;
     switch (a) {
         case ACT_PLAY: launchGame(); break;
-        case ACT_SFX: gAudio.sfxOn = !gAudio.sfxOn; saveConfig(); openSettings(); app.menu.sel = sel; break;
-        case ACT_MUSIC: gAudio.setMusic(!gAudio.musicOn); saveConfig(); openSettings(); app.menu.sel = sel; break;
-        case ACT_BRIGHTNESS:
-            if (R_SUCCEEDED(lblInitialize())) {
-                float b = 0.5f;
-                lblGetCurrentBrightnessSetting(&b);
-                b = b >= 0.99f ? 0.25f : std::min(1.0f, b + 0.25f);
-                lblSetCurrentBrightnessSetting(b);
-                lblExit();
-                app.showToast(format("Brilho: %d%%", (int)(b * 100 + 0.5f)));
-            }
-            openSettings();
-            app.menu.sel = sel;
+        case ACT_CLOSE: break;
+        case ACT_BACK_SET: openSettings(); break;
+        case ACT_SET_MAIN: openSettings(); break;
+        case ACT_SET_NET: openNetSettings(); break;
+        case ACT_SET_BT: openBtSettings(); break;
+        case ACT_SET_DATA: openDataSettings(); break;
+        case ACT_SET_DATA_APP: openDataAppSettings(arg); break;
+        case ACT_SET_DISPLAY: openDisplaySettings(); break;
+        case ACT_SET_USERS: openUsersSettings(); break;
+        case ACT_USER_DETAIL: openUserDetail(arg); break;
+        case ACT_SET_SYS: openSysSettings(); break;
+        case ACT_SET_LAUNCHER: openLauncherSettings(); break;
+        case ACT_SFX:
+            gAudio.sfxOn = !gAudio.sfxOn;
+            saveConfig();
+            openDisplaySettings(sel);
             break;
+        case ACT_MUSIC:
+            gAudio.setMusic(!gAudio.musicOn);
+            saveConfig();
+            openDisplaySettings(sel);
+            break;
+        case ACT_VOLUME: {
+            int v = gAudio.volumePct + (arg != 0 ? arg : 10);
+            if (arg == 0 && v > 100) v = 20;
+            gAudio.setVolumePct(v);
+            saveConfig();
+            openDisplaySettings(sel);
+            break;
+        }
+        case ACT_BRIGHTNESS: {
+            if (!gLblOk) { app.showToast("Serviço de brilho (lbl) indisponível"); openDisplaySettings(sel); break; }
+            float b = 0.5f;
+            lblGetCurrentBrightnessSetting(&b);
+            if (arg != 0) b = clampf(b + arg / 100.0f, 0.05f, 1.0f);
+            else b = b >= 0.99f ? 0.2f : std::min(1.0f, b + 0.2f);
+            Result rc = lblSetCurrentBrightnessSetting(b);
+            if (R_FAILED(rc)) app.showToast(format("Sem permissão para brilho (0x%X)", rc));
+            openDisplaySettings(sel);
+            break;
+        }
+        case ACT_AUTOBRIGHT: {
+            if (!gLblOk) { app.showToast("Serviço lbl indisponível"); openDisplaySettings(sel); break; }
+            bool en = false;
+            lblIsAutoBrightnessControlEnabled(&en);
+            Result rc = en ? lblDisableAutoBrightnessControl() : lblEnableAutoBrightnessControl();
+            if (R_FAILED(rc)) app.showToast(format("Erro ao mudar brilho automático (0x%X)", rc));
+            openDisplaySettings(sel);
+            break;
+        }
+        case ACT_VIBRATION: {
+            if (!gSetSysOk) { app.showToast("Serviço setsys indisponível"); openDisplaySettings(sel); break; }
+            float vv = 1.0f;
+            setsysGetVibrationMasterVolume(&vv);
+            if (arg != 0) vv = clampf(vv + arg / 100.0f, 0.0f, 1.0f);
+            else vv = vv >= 0.99f ? 0.0f : std::min(1.0f, vv + 0.25f);
+            Result rc = setsysSetVibrationMasterVolume(vv);
+            if (R_FAILED(rc)) app.showToast(format("Sem permissão para vibração (0x%X)", rc));
+            openDisplaySettings(sel);
+            break;
+        }
+        case ACT_SLEEP_HH:
+        case ACT_SLEEP_TV: {
+            if (!gSetSysOk) { app.showToast("Serviço setsys indisponível"); openDisplaySettings(sel); break; }
+            SetSysSleepSettings sl;
+            std::memset(&sl, 0, sizeof(sl));
+            Result rc = setsysGetSleepSettings(&sl);
+            if (R_SUCCEEDED(rc)) {
+                if (a == ACT_SLEEP_HH) sl.handheld_sleep_plan = (SetSysHandheldSleepPlan)(((int)sl.handheld_sleep_plan + 1) % 6);
+                else sl.console_sleep_plan = (SetSysConsoleSleepPlan)(((int)sl.console_sleep_plan + 1) % 6);
+                rc = setsysSetSleepSettings(&sl);
+            }
+            if (R_FAILED(rc)) app.showToast(format("Sem permissão para suspensão (0x%X)", rc));
+            openDisplaySettings(sel);
+            break;
+        }
+        case ACT_SYS_THEME: {
+            if (!gSetSysOk) { app.showToast("Serviço setsys indisponível"); openDisplaySettings(sel); break; }
+            ColorSetId cs = ColorSetId_Dark;
+            setsysGetColorSetId(&cs);
+            Result rc = setsysSetColorSetId(cs == ColorSetId_Light ? ColorSetId_Dark : ColorSetId_Light);
+            if (R_FAILED(rc)) app.showToast(format("Sem permissão para tema (0x%X)", rc));
+            openDisplaySettings(sel);
+            break;
+        }
         case ACT_KEY: {
             std::string k = sgdbKey();
             if (keyboard("Chave de API do steamgriddb.com", k, 64)) {
@@ -3989,14 +4400,20 @@ static void runAction(Action a, int arg) {
                     app.showToast("Chave salva");
                 }
             }
+            openLauncherSettings(sel);
             break;
         }
         case ACT_UNHIDE_ALL:
             for (Item& it : gItems) it.hidden = false;
             saveLayout();
             refreshView();
+            app.showToast("Itens ocultos restaurados");
+            openLauncherSettings(sel);
             break;
-        case ACT_CLEAR_CACHE: clearCache(); app.showToast("Cache limpo"); break;
+        case ACT_CLEAR_CACHE:
+            clearCache();
+            app.showToast("Cache limpo");
+            break;
         case ACT_PROFILES: goProfiles(); break;
         case ACT_EXIT: app.running = false; break;
         case ACT_CONTROLLERS:
@@ -4011,16 +4428,46 @@ static void runAction(Action a, int arg) {
             if (!gDiscord.connected && !gDiscord.authRunning) gDiscord.startAuth();
             else if (gDiscord.connected && gDiscord.guilds.empty() && !gDiscord.clientBusy) gDiscord.startApi(Discord::API_HOME);
             break;
-        case ACT_MII: miiLaShowMiiEdit(MiiSpecialKeyCode_Normal); break;
+        case ACT_MII: {
+            Result rc = miiLaShowMiiEdit(MiiSpecialKeyCode_Normal);
+            if (R_FAILED(rc)) app.showToast(format("Editor de Miis indisponível (0x%X)", rc));
+            openUsersSettings(sel);
+            break;
+        }
         case ACT_NEWUSER:
             addUser();
+            openUsersSettings();
+            break;
+        case ACT_USER_USE:
+            if (arg >= 0 && arg < (int)gProfiles.size()) {
+                app.activeProfile = arg;
+                app.showToast("Perfil ativo: " + gProfiles[arg].name);
+            }
+            openUsersSettings();
+            break;
+        case ACT_USER_NICK:
+            if (arg >= 0 && arg < (int)gProfiles.size()) {
+                Result rc = pselShowUserNicknameEditor(gProfiles[arg].uid);
+                if (R_FAILED(rc)) app.showToast(format("Use Title Override/qlaunch para editar apelido (0x%X)", rc));
+                else loadProfiles();
+                clampActiveProfile();
+                openUserDetail(arg);
+            }
+            break;
+        case ACT_USER_ICON:
+            if (arg >= 0 && arg < (int)gProfiles.size()) {
+                Result rc = pselShowUserIconEditor(gProfiles[arg].uid);
+                if (R_FAILED(rc)) app.showToast(format("Use Title Override/qlaunch para editar avatar (0x%X)", rc));
+                else loadProfiles();
+                clampActiveProfile();
+                openUserDetail(arg);
+            }
             break;
         case ACT_POWER: openPowerMenu(); break;
         case ACT_COLOR:
             gColor = (gColor + 1) % 3;
             saveConfig();
-            openSettings();
-            app.menu.sel = sel;
+            openLauncherSettings(sel);
             break;
         case ACT_THEME:
             gTheme = !gTheme;
@@ -4032,23 +4479,185 @@ static void runAction(Action a, int arg) {
             app.fade = 1.0f;
             app.enter = 0;
             break;
-        case ACT_NET: {
-            NifmInternetConnectionType type;
-            NifmInternetConnectionStatus st;
-            u32 bars = 0;
-            std::string info = "Sem conexão";
-            if (gNifmOk && R_SUCCEEDED(nifmGetInternetConnectionStatus(&type, &bars, &st)) && st == NifmInternetConnectionStatus_Connected)
-                info = type == NifmInternetConnectionType_WiFi ? format("Wi-Fi conectado, sinal %u de 3", bars) : "Conectado por cabo";
-            openMenu("Rede", {info}, {{"Fechar", ACT_CLOSE}});
+        case ACT_NET: openNetSettings(); break;
+        case ACT_AIRPLANE: {
+            bool wl = true;
+            Result rc = MAKERESULT(Module_Libnx, 1);
+            if (gNifmOk && R_SUCCEEDED(nifmIsWirelessCommunicationEnabled(&wl)))
+                rc = nifmSetWirelessCommunicationEnabled(!wl);
+            else if (gSetSysOk && R_SUCCEEDED(setsysGetWirelessLanEnableFlag(&wl)))
+                rc = setsysSetWirelessLanEnableFlag(!wl);
+            if (R_FAILED(rc)) app.showToast(format("Permissão negada p/ Modo Avião (0x%X). Use qlaunch/Admin.", rc));
+            else app.showToast(!wl ? "Wi-Fi religado" : "Modo Avião ativado");
+            openNetSettings(sel);
             break;
         }
-        case ACT_SLEEP: appletStartSleepSequence(true); break;
-        case ACT_SHUTDOWN:
-            if (R_SUCCEEDED(spsmInitialize())) {
-                spsmShutdown(false);
-                spsmExit();
+        case ACT_WIFI_APPLET: {
+            AppletHolder h;
+            Result rc = appletCreateLibraryApplet(&h, AppletId_LibraryAppletNetConnect, LibAppletMode_AllForeground);
+            if (R_SUCCEEDED(rc)) {
+                rc = appletHolderStart(&h);
+                if (R_SUCCEEDED(rc)) appletHolderJoin(&h);
+                appletHolderClose(&h);
+                gInput.init();
+            }
+            if (R_FAILED(rc)) app.showToast(format("Assistente Wi-Fi retornou 0x%X (abra em Title Override)", rc));
+            openNetSettings(sel);
+            break;
+        }
+        case ACT_WIFI_MANUAL: {
+            std::string ssid, pass;
+            if (!keyboard("Nome da rede Wi-Fi (SSID)", ssid, 32)) { openNetSettings(sel); break; }
+            keyboard("Senha do Wi-Fi (vazio = aberta)", pass, 64);
+            NifmNetworkProfileData prof;
+            std::memset(&prof, 0, sizeof(prof));
+            nifmGetCurrentNetworkProfile(&prof);
+            std::memset(prof.network_name, 0, sizeof(prof.network_name));
+            std::memcpy(prof.network_name, ssid.c_str(), std::min<size_t>(ssid.size(), sizeof(prof.network_name) - 1));
+            std::memset(prof.wireless_setting_data.ssid, 0, sizeof(prof.wireless_setting_data.ssid));
+            size_t sLen = std::min<size_t>(ssid.size(), sizeof(prof.wireless_setting_data.ssid) - 1);
+            std::memcpy(prof.wireless_setting_data.ssid, ssid.c_str(), sLen);
+            prof.wireless_setting_data.ssid_len = (u8)sLen;
+            std::memset(prof.wireless_setting_data.passphrase, 0, sizeof(prof.wireless_setting_data.passphrase));
+            std::memcpy(prof.wireless_setting_data.passphrase, pass.c_str(), std::min<size_t>(pass.size(), sizeof(prof.wireless_setting_data.passphrase) - 1));
+            Uuid newUuid;
+            std::memset(&newUuid, 0, sizeof(newUuid));
+            Result rc = gNifmOk ? nifmSetNetworkProfile(&prof, &newUuid) : MAKERESULT(Module_Libnx, 1);
+            if (R_FAILED(rc)) app.showToast(format("Não foi possível salvar perfil Wi-Fi (0x%X). Requer nifm:a/qlaunch.", rc));
+            else app.showToast("Perfil Wi-Fi salvo: " + ssid);
+            openNetSettings(sel);
+            break;
+        }
+        case ACT_BT_TOGGLE: {
+            if (!gSetSysOk) { app.showToast("Serviço setsys indisponível"); openBtSettings(sel); break; }
+            bool en = true;
+            setsysGetBluetoothEnableFlag(&en);
+            Result rc = setsysSetBluetoothEnableFlag(!en);
+            if (R_FAILED(rc)) app.showToast(format("Sem permissão para Bluetooth (0x%X)", rc));
+            else app.showToast(!en ? "Bluetooth ativado" : "Bluetooth desativado");
+            openBtSettings(sel);
+            break;
+        }
+        case ACT_BT_PROBE: {
+            Result r1 = btmInitialize();
+            if (R_SUCCEEDED(r1)) btmExit();
+            Result r2 = btdrvInitialize();
+            if (R_SUCCEEDED(r2)) btdrvExit();
+            app.showToast(format("btm: 0x%X  |  btdrv: 0x%X", r1, r2));
+            openBtSettings(sel);
+            break;
+        }
+        case ACT_APP_DEL_ASK:
+            if (arg >= 0 && arg < (int)gItems.size()) {
+                openMenu("Desinstalar software?", {
+                    gItems[arg].name,
+                    "O aplicativo será apagado completamente do console."
+                }, {
+                    {"Confirmar desinstalação", ACT_APP_DEL_DO, arg},
+                    {"Cancelar", ACT_SET_DATA_APP, arg}
+                });
             }
             break;
+        case ACT_APP_DEL_DO:
+            if (arg >= 0 && arg < (int)gItems.size()) {
+                u64 tid = gItems[arg].id;
+                Result rc = gNsOk ? nsDeleteApplicationCompletely(tid) : MAKERESULT(Module_Libnx, 1);
+                if (R_FAILED(rc)) {
+                    app.showToast(format("Falha ao desinstalar (0x%X). Requer permissão ns.", rc));
+                    openDataAppSettings(arg);
+                } else {
+                    if (gItems[arg].icon) SDL_DestroyTexture(gItems[arg].icon);
+                    if (gItems[arg].blur) SDL_DestroyTexture(gItems[arg].blur);
+                    gItems.erase(gItems.begin() + arg);
+                    saveLayout();
+                    refreshView();
+                    app.showToast("Software desinstalado");
+                    openDataSettings();
+                }
+            }
+            break;
+        case ACT_SAVE_DEL_ASK1:
+            if (arg >= 0 && arg < (int)gItems.size()) {
+                openMenu("Apagar saves? (1/2)", {
+                    gItems[arg].name,
+                    "Todos os dados salvos do perfil ativo serão perdidos!"
+                }, {
+                    {"Sim, continuar", ACT_SAVE_DEL_ASK2, arg},
+                    {"Cancelar", ACT_SET_DATA_APP, arg}
+                });
+            }
+            break;
+        case ACT_SAVE_DEL_ASK2:
+            if (arg >= 0 && arg < (int)gItems.size()) {
+                openMenu("CONFIRMAÇÃO FINAL (2/2)", {
+                    gItems[arg].name,
+                    "Esta ação NÃO pode ser desfeita. Apagar save agora?"
+                }, {
+                    {"APAGAR SAVE AGORA", ACT_SAVE_DEL_DO, arg},
+                    {"Cancelar", ACT_SET_DATA_APP, arg}
+                });
+            }
+            break;
+        case ACT_SAVE_DEL_DO:
+            if (arg >= 0 && arg < (int)gItems.size()) {
+                FsSaveDataAttribute attr;
+                std::memset(&attr, 0, sizeof(attr));
+                attr.application_id = gItems[arg].id;
+                attr.save_data_type = FsSaveDataType_Account;
+                if (app.activeProfile >= 0 && app.activeProfile < (int)gProfiles.size())
+                    attr.uid = gProfiles[app.activeProfile].uid;
+                Result rc = fsDeleteSaveDataFileSystemBySaveDataAttribute(FsSaveDataSpaceId_User, &attr);
+                if (R_FAILED(rc)) app.showToast(format("Falha ao apagar save (0x%X)", rc));
+                else app.showToast("Save apagado com sucesso");
+                openDataAppSettings(arg);
+            }
+            break;
+        case ACT_SLEEP: {
+            Result rc = appletStartSleepSequence(true);
+            if (R_FAILED(rc)) app.showToast(format("Repouso indisponível neste modo (0x%X)", rc));
+            break;
+        }
+        case ACT_REBOOT_ASK:
+            openMenu("Reiniciar console?", {"O Switch será reiniciado agora."}, {
+                {"Confirmar reinicialização", ACT_REBOOT},
+                {"Cancelar", ACT_SET_SYS}
+            });
+            break;
+        case ACT_REBOOT: {
+            Result rc = bpcInitialize();
+            if (R_SUCCEEDED(rc)) { rc = bpcRebootSystem(); bpcExit(); }
+            if (R_FAILED(rc) && R_SUCCEEDED(spsmInitialize())) { rc = spsmShutdown(true); spsmExit(); }
+            if (R_FAILED(rc)) app.showToast(format("Reinício negado (0x%X)", rc));
+            break;
+        }
+        case ACT_PAYLOAD_ASK:
+            openMenu("Reiniciar para Payload?", {
+                "Usa reboot_payload.bin / Hekate no Atmosphère, se configurado."
+            }, {
+                {"Confirmar reboot para Payload", ACT_PAYLOAD},
+                {"Cancelar", ACT_SET_SYS}
+            });
+            break;
+        case ACT_PAYLOAD: {
+            Result rc = bpcInitialize();
+            if (R_SUCCEEDED(rc)) { rc = bpcRebootSystem(); bpcExit(); }
+            if (R_FAILED(rc) && R_SUCCEEDED(spsmInitialize())) { rc = spsmShutdown(true); spsmExit(); }
+            if (R_FAILED(rc)) app.showToast(format("Payload reboot indisponível (0x%X)", rc));
+            break;
+        }
+        case ACT_SHUTDOWN_ASK:
+            openMenu("Desligar console?", {"O Nintendo Switch será desligado."}, {
+                {"Confirmar desligamento", ACT_SHUTDOWN},
+                {"Cancelar", ACT_SET_SYS}
+            });
+            break;
+        case ACT_SHUTDOWN: {
+            Result rc = spsmInitialize();
+            if (R_SUCCEEDED(rc)) { rc = spsmShutdown(false); spsmExit(); }
+            if (R_FAILED(rc) && R_SUCCEEDED(bpcInitialize())) { rc = bpcShutdownSystem(); bpcExit(); }
+            if (R_FAILED(rc)) app.showToast(format("Desligamento negado (0x%X)", rc));
+            break;
+        }
         case ACT_COVER:
         case ACT_LOGO:
         case ACT_BACKGROUND:
@@ -4279,10 +4888,26 @@ static void handleInput(u64 k) {
         int n = (int)app.menu.items.size();
         if (up && app.menu.sel > 0) { app.menu.sel--; gAudio.play(SFX_MOVE); }
         if (dn && app.menu.sel < n - 1) { app.menu.sel++; gAudio.play(SFX_MOVE); }
-        if (b) { app.menu.open = false; gAudio.play(SFX_BACK); }
-        else if (a && n) {
+        if ((left || right) && n && app.menu.items[app.menu.sel].slider >= 0) {
+            int delta = right ? 5 : -5;
             MenuItem m = app.menu.items[app.menu.sel];
-            if (m.action != ACT_PLAY) gAudio.play(m.action == ACT_CLOSE ? SFX_BACK : SFX_SELECT);
+            gAudio.play(SFX_MOVE);
+            runAction(m.action, delta);
+            return;
+        }
+        if (b) {
+            gAudio.play(SFX_BACK);
+            switch (app.menu.page) {
+                case SET_NET: case SET_BT: case SET_DATA: case SET_DISPLAY: case SET_USERS: case SET_SYS: case SET_LAUNCHER:
+                    openSettings();
+                    break;
+                case SET_DATA_APP: openDataSettings(); break;
+                case SET_USER_DETAIL: openUsersSettings(); break;
+                default: app.menu.open = false; break;
+            }
+        } else if (a && n) {
+            MenuItem m = app.menu.items[app.menu.sel];
+            if (m.action != ACT_PLAY) gAudio.play((m.action == ACT_CLOSE || m.action == ACT_BACK_SET) ? SFX_BACK : SFX_SELECT);
             runAction(m.action, m.arg);
         }
         return;
@@ -5035,16 +5660,29 @@ static void renderOverlays() {
         iconGear(108, 66, WHITE);
         drawText(m.title, 140, 48, 32, WHITE);
         line(64, 108, SCREEN_W - 64, 108, 1.5f, rgba(255, 255, 255, 120));
-        int first = std::max(0, m.sel - 8);
-        for (int i = first; i < (int)m.items.size() && i < first + 9; i++) {
-            SDL_FRect r = {160, 122.0f + (i - first) * 62, 960, 58};
+        float infoY = 122.0f;
+        for (const auto& s : m.info) {
+            drawText(ellipsize(s, 18, false, 1040), 160, infoY, 18, rgba(215, 222, 240, 225));
+            infoY += 28.0f;
+        }
+        float listTop = m.info.empty() ? 124.0f : infoY + 12.0f;
+        int visible = m.info.empty() ? 9 : std::max(4, (int)((650.0f - listTop) / 60.0f));
+        int first = std::max(0, m.sel - visible + 1);
+        for (int i = first; i < (int)m.items.size() && i < first + visible; i++) {
+            SDL_FRect r = {160, listTop + (i - first) * 60.0f, 960, 56};
             if (i == m.sel) {
                 fillRounded(r, 2, rgba(255, 255, 255, 40));
                 glowBorder(r, 2, 0.8f);
             }
-            strokeRounded({r.x + 18, r.y + 15, 28, 28}, 4, 2, WHITE);
-            drawText(m.items[i].label, r.x + 68, r.y + 15, 22, WHITE);
-            line(r.x + 68, r.y + 59, r.x + r.w, r.y + 59, 1.0f, rgba(255, 255, 255, 45));
+            strokeRounded({r.x + 18, r.y + 14, 28, 28}, 4, 2, WHITE);
+            drawText(ellipsize(m.items[i].label, 21, false, m.items[i].slider >= 0 ? 600 : 860), r.x + 68, r.y + 14, 21, WHITE);
+            if (m.items[i].slider >= 0) {
+                float sx = r.x + r.w - 230.0f, sw = 196.0f, sy = r.y + 24.0f;
+                fillRounded({sx, sy, sw, 8}, 4, rgba(255, 255, 255, 65));
+                fillRounded({sx, sy, sw * clampf(m.items[i].slider / 100.0f, 0.0f, 1.0f), 8}, 4, rgba(90, 200, 255, 255));
+                fillCircle(sx + sw * clampf(m.items[i].slider / 100.0f, 0.0f, 1.0f), sy + 4, 8, WHITE);
+            }
+            line(r.x + 68, r.y + 57, r.x + r.w, r.y + 57, 1.0f, rgba(255, 255, 255, 45));
         }
         drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_B, "Voltar"}});
     } else if (app.menu.open && app.menu.full) {
@@ -5053,7 +5691,6 @@ static void renderOverlays() {
                      rgba(16, 17, 29, 255), rgba(10, 12, 24, 255),
                      rgba(6, 7, 15, 255), rgba(12, 11, 18, 255));
         float breathe = 0.90f + 0.10f * std::sin(gTime * 0.65f);
-        // Feixe de luz champagne descendo do topo centro-esquerdo
         for (int i = 0; i < 3; i++) {
             float spread = 95.0f + i * 75.0f;
             SDL_Color c0 = rgba(232, 198, 170, (int)((34 - i * 8) * breathe));
@@ -5074,20 +5711,26 @@ static void renderOverlays() {
         float e = clampf(app.settingsEnter, 0.0f, 1.0f);
         float slideY = 18.0f * (1.0f - e);
 
-        drawText(m.title, 104, 48 + slideY * 0.5f, 34, withAlpha(WHITE, e), 0, false, false);
+        drawText(m.title, 104, 42 + slideY * 0.5f, 34, withAlpha(WHITE, e), 0, false, false);
 
+        float infoY = 96.0f + slideY * 0.6f;
+        for (const auto& s : m.info) {
+            drawText(ellipsize(s, 17, false, 980), 104, infoY, 17, rgba(216, 206, 196, (int)(225 * e)), 0, false, false);
+            infoY += 26.0f;
+        }
+
+        const float listX = 200.0f, listW = 880.0f;
+        const float listY = (m.info.empty() ? 140.0f : std::max(148.0f, infoY + 14.0f)) + slideY;
+        const float rowH = 68.0f;
         const int visible = 6;
         int total = (int)m.items.size();
         int first = std::max(0, m.sel - (visible - 2));
         if (first + visible > total) first = std::max(0, total - visible);
         int count = std::min(visible, total - first);
 
-        const float listX = 232.0f, listW = 816.0f, listY = 148.0f + slideY, rowH = 68.0f;
-        // Moldura de foco retangular deslizante
         float fy = listY + app.settingsAnim * rowH;
         SDL_FRect focusRect = {listX, fy, listW, rowH};
         fillRounded(focusRect, 3.0f, rgba(255, 255, 255, (int)(11 * e)));
-        // Brilho quente suave na borda inferior do item selecionado
         gradientQuad(listX + 24, fy + rowH - 22, listW - 48, 22,
                      rgba(225, 194, 168, 0), rgba(225, 194, 168, 0),
                      rgba(225, 194, 168, (int)(26 * e)), rgba(225, 194, 168, (int)(26 * e)));
@@ -5095,23 +5738,20 @@ static void renderOverlays() {
 
         auto drawSettingIcon = [&](Action act, float ix, float iy, SDL_Color c) {
             switch (act) {
-                case ACT_SFX: iconSpeaker(ix, iy, c, !gAudio.sfxOn); break;
+                case ACT_SFX: case ACT_VOLUME: iconSpeaker(ix, iy, c, !gAudio.sfxOn && act == ACT_SFX); break;
                 case ACT_MUSIC: iconMusicNote(ix, iy, c); break;
-                case ACT_THEME:
-                case ACT_COLOR: iconCube(ix, iy, c); break;
-                case ACT_BRIGHTNESS: iconSun(ix, iy, c); break;
-                case ACT_CONTROLLERS: iconSmallPad(ix, iy, c); break;
-                case ACT_NET: iconWifi(ix, iy, c); break;
+                case ACT_THEME: case ACT_COLOR: case ACT_SYS_THEME: case ACT_SET_LAUNCHER: iconCube(ix, iy, c); break;
+                case ACT_BRIGHTNESS: case ACT_AUTOBRIGHT: case ACT_SET_DISPLAY: iconSun(ix, iy, c); break;
+                case ACT_CONTROLLERS: case ACT_VIBRATION: iconSmallPad(ix, iy, c); break;
+                case ACT_NET: case ACT_SET_NET: case ACT_AIRPLANE: case ACT_WIFI_MANUAL: case ACT_WIFI_APPLET: iconWifi(ix, iy, c); break;
+                case ACT_SET_BT: case ACT_BT_TOGGLE: case ACT_BT_PROBE: iconBluetooth(ix, iy, c); break;
                 case ACT_DISCORD: iconDiscord(ix, iy, c); break;
-                case ACT_MII:
-                case ACT_NEWUSER:
-                case ACT_PROFILES: iconUserBadge(ix, iy, c); break;
-                case ACT_POWER:
-                case ACT_EXIT: iconPower(ix, iy, c); break;
+                case ACT_MII: case ACT_NEWUSER: case ACT_PROFILES: case ACT_SET_USERS: case ACT_USER_DETAIL: case ACT_USER_USE: case ACT_USER_NICK: case ACT_USER_ICON: iconUserBadge(ix, iy, c); break;
+                case ACT_POWER: case ACT_EXIT: case ACT_SET_SYS: case ACT_SLEEP: case ACT_REBOOT_ASK: case ACT_PAYLOAD_ASK: case ACT_SHUTDOWN_ASK: iconPower(ix, iy, c); break;
                 case ACT_KEY: iconKey(ix, iy, c); break;
-                case ACT_CLEAR_CACHE:
-                case ACT_UNHIDE_ALL: iconStorage(ix, iy, c); break;
-                case ACT_CLOSE: iconBook(ix, iy, c); break;
+                case ACT_SET_DATA: case ACT_SET_DATA_APP: case ACT_CLEAR_CACHE: case ACT_UNHIDE_ALL: iconStorage(ix, iy, c); break;
+                case ACT_APP_DEL_ASK: case ACT_SAVE_DEL_ASK1: iconTrash(ix, iy, c); break;
+                case ACT_CLOSE: case ACT_BACK_SET: iconBook(ix, iy, c); break;
                 default: iconGear(ix, iy, c); break;
             }
         };
@@ -5122,8 +5762,15 @@ static void renderOverlays() {
             float ry = listY + idx * rowH;
             SDL_Color ic = rgba(255, 255, 255, (int)((sel ? 255 : 225) * e));
             drawSettingIcon(m.items[i].action, listX + 30.0f, ry + rowH * 0.5f, ic);
-            drawText(m.items[i].label, listX + 64.0f, ry + 20.0f, 21,
+            int maxTxtW = m.items[i].slider >= 0 ? 540 : 780;
+            drawText(ellipsize(m.items[i].label, 21, false, maxTxtW), listX + 64.0f, ry + 20.0f, 21,
                      rgba(255, 255, 255, (int)((sel ? 255 : 230) * e)), 0, false, false);
+            if (m.items[i].slider >= 0) {
+                float sx = listX + listW - 238.0f, sw = 204.0f, sy = ry + rowH * 0.5f - 4.0f;
+                fillRounded({sx, sy, sw, 8}, 4, rgba(255, 255, 255, (int)(55 * e)));
+                fillRounded({sx, sy, sw * clampf(m.items[i].slider / 100.0f, 0.0f, 1.0f), 8}, 4, rgba(232, 198, 170, (int)(245 * e)));
+                fillCircle(sx + sw * clampf(m.items[i].slider / 100.0f, 0.0f, 1.0f), sy + 4, 8.5f, withAlpha(WHITE, e));
+            }
             if (!sel && idx < count - 1) {
                 line(listX + 64.0f, ry + rowH, listX + listW, ry + rowH, 1.0f,
                      rgba(255, 255, 255, (int)(36 * e)));
@@ -5185,23 +5832,38 @@ static void renderOverlays() {
         fillRounded({cx + 70, cy - 68, 44, 128}, 18, rgba(46, 204, 113, 255));
         fillCircle(cx + 92, cy - 30, 6, rgba(25, 25, 25, 220));
         fillCircle(cx + 92, cy + 8, 8, rgba(25, 25, 25, 220));
-        // Indicadores de bateria abaixo do console
+        // Indicadores de bateria reais por controle via HidPowerInfo
         u32 bat = cachedBatteryPct();
-        auto drawBat = [&](float bx, float by, int pct) {
-            strokeRounded({bx - 12, by - 7, 22, 14}, 2, 1.5f, WHITE);
-            fillRounded({bx + 10, by - 3, 3, 6}, 1, WHITE);
-            float fw = 18.0f * clampf(pct / 100.0f, 0.1f, 1.0f);
-            fillRounded({bx - 10, by - 5, fw, 10}, 1, WHITE);
+        auto drawBat = [&](float bx, float by, int pct, bool charging) {
+            SDL_Color bc = charging ? rgba(87, 242, 135, 255) : WHITE;
+            strokeRounded({bx - 12, by - 7, 22, 14}, 2, 1.5f, bc);
+            fillRounded({bx + 10, by - 3, 3, 6}, 1, bc);
+            float fw = 18.0f * clampf(pct / 100.0f, 0.12f, 1.0f);
+            fillRounded({bx - 10, by - 5, fw, 10}, 1, bc);
         };
-        drawBat(cx - 92, cy + 86, 100);
-        drawBat(cx, cy + 86, (int)bat);
-        drawBat(cx + 92, cy + 86, 100);
+        HidPowerInfo hhL, hhR, p1S, p1L, p1R;
+        std::memset(&hhL, 0, sizeof(hhL)); std::memset(&hhR, 0, sizeof(hhR));
+        std::memset(&p1S, 0, sizeof(p1S)); std::memset(&p1L, 0, sizeof(p1L)); std::memset(&p1R, 0, sizeof(p1R));
+        hidGetNpadPowerInfoSplit(HidNpadIdType_Handheld, &hhL, &hhR);
+        hidGetNpadPowerInfoSingle(HidNpadIdType_No1, &p1S);
+        hidGetNpadPowerInfoSplit(HidNpadIdType_No1, &p1L, &p1R);
+        int leftPct = hhL.is_powered ? (int)(hhL.battery_level * 25) : 100;
+        int rightPct = hhR.is_powered ? (int)(hhR.battery_level * 25) : 100;
+        drawBat(cx - 92, cy + 86, leftPct, hhL.is_charging);
+        drawBat(cx, cy + 86, (int)bat, false);
+        drawBat(cx + 92, cy + 86, rightPct, hhR.is_charging);
 
         bool wireless = padGetStyleSet(&gInput.pad) & (HidNpadStyleTag_NpadFullKey | HidNpadStyleTag_NpadJoyDual | HidNpadStyleTag_NpadJoyLeft | HidNpadStyleTag_NpadJoyRight);
+        std::string batInfo = wireless
+            ? format("Sem fio P1: %d%% %s | L: %d%% R: %d%%",
+                     (int)(p1S.battery_level * 25), p1S.is_charging ? "(carregando)" : "",
+                     (int)(p1L.battery_level * 25), (int)(p1R.battery_level * 25))
+            : format("Joy-Con Esq: %d%%  |  Console: %u%%  |  Joy-Con Dir: %d%%", leftPct, bat, rightPct);
         drawText(wireless ? "Controles sem fio conectados." : "Não há outros controles conectados.",
-                 cx, cy + 165, 19, rgba(210, 210, 210, 230), 1, false, false);
+                 cx, cy + 148, 19, rgba(210, 210, 210, 230), 1, false, false);
+        drawText(batInfo, cx, cy + 178, 16, rgba(190, 225, 240, 220), 1, false, false);
         if (!app.ctrlMsg.empty()) {
-            drawText(app.ctrlMsg, cx, cy + 210, 17, rgba(110, 215, 255, 240), 1, false, false);
+            drawText(app.ctrlMsg, cx, cy + 216, 17, rgba(110, 215, 255, 240), 1, false, false);
         }
 
         // Botoes na coluna da direita
@@ -5409,7 +6071,11 @@ int main(int argc, char** argv) {
     bool romfsOk = R_SUCCEEDED(romfsInit());
     bool plOk = R_SUCCEEDED(plInitialize(PlServiceType_User));
     gNsOk = R_SUCCEEDED(nsInitialize());
-    gNifmOk = R_SUCCEEDED(nifmInitialize(NifmServiceType_User));
+    gNifmOk = R_SUCCEEDED(nifmInitialize(NifmServiceType_Admin)) ||
+              R_SUCCEEDED(nifmInitialize(NifmServiceType_System)) ||
+              R_SUCCEEDED(nifmInitialize(NifmServiceType_User));
+    gSetSysOk = R_SUCCEEDED(setsysInitialize());
+    gLblOk = R_SUCCEEDED(lblInitialize());
     gPsmOk = R_SUCCEEDED(psmInitialize());
     gAccOk = R_SUCCEEDED(accountInitialize(AccountServiceType_System));
     gPdmOk = R_SUCCEEDED(pdmqryInitialize());
@@ -5542,6 +6208,8 @@ int main(int argc, char** argv) {
     if (gPdmOk) pdmqryExit();
     if (gAccOk) accountExit();
     if (gNsOk) nsExit();
+    if (gLblOk) lblExit();
+    if (gSetSysOk) setsysExit();
     if (gNifmOk) nifmExit();
     if (gPsmOk) psmExit();
     if (plOk) plExit();
