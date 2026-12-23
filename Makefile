@@ -29,7 +29,7 @@ CXXFLAGS	:=	$(CFLAGS) -fno-rtti -fno-exceptions
 ASFLAGS		:=	-g $(ARCH)
 LDFLAGS		=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-LIBS		:=	$(PKG_LIBS) -lnx -lm
+LIBS += $(shell $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config --libs libcurl) -lz -lnx
 
 LIBDIRS		:=	$(PORTLIBS) $(LIBNX)
 
