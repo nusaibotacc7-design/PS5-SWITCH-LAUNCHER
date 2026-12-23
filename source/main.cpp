@@ -385,12 +385,13 @@ struct Audio {
             if (!chunk[SFX_SELECT]) synth(pcm[SFX_SELECT], 0.35f, {{660, 0, 0.14f, 0.2f, 18}, {990, 0.08f, 0.24f, 0.18f, 14}});
             if (!chunk[SFX_BACK]) synth(pcm[SFX_BACK], 0.22f, {{494, 0, 0.1f, 0.2f, 24}, {330, 0.06f, 0.14f, 0.2f, 20}});
             if (!chunk[SFX_TAB]) synth(pcm[SFX_TAB], 0.2f, {{740, 0, 0.1f, 0.16f, 28}, {1110, 0.04f, 0.12f, 0.12f, 28}});
-        }
-        if (s16) {
-            if (!chunk[SFX_MOVE]) synth(pcm[SFX_MOVE], 0.14f, {{1760, 0, 0.11f, 0.16f, 38}, {2637, 0.006f, 0.09f, 0.07f, 50}});
+        } else if (s16) {
+            if (!chunk[SFX_MOVE]) synth(pcm[SFX_MOVE], 0.10f, {{1568, 0, 0.08f, 0.12f, 48}, {2349, 0.006f, 0.06f, 0.05f, 60}});
             if (!chunk[SFX_SELECT]) synth(pcm[SFX_SELECT], 0.65f, {{523.25f, 0, 0.5f, 0.14f, 7}, {659.25f, 0.03f, 0.5f, 0.13f, 7}, {783.99f, 0.06f, 0.5f, 0.12f, 7}, {1046.5f, 0.09f, 0.52f, 0.11f, 8}});
             if (!chunk[SFX_BACK]) synth(pcm[SFX_BACK], 0.3f, {{392.0f, 0, 0.18f, 0.2f, 16}, {261.63f, 0.05f, 0.22f, 0.22f, 14}});
             if (!chunk[SFX_TAB]) synth(pcm[SFX_TAB], 0.35f, {{880, 0, 0.2f, 0.11f, 16}, {1318.5f, 0.05f, 0.24f, 0.11f, 14}});
+        }
+        if (s16) {
             for (int i = 0; i < SFX_COUNT; i++)
                 if (!chunk[i] && !pcm[i].empty())
                     chunk[i] = Mix_QuickLoad_RAW((Uint8*)pcm[i].data(), (Uint32)(pcm[i].size() * sizeof(Sint16)));
@@ -923,6 +924,7 @@ struct Wallpapers {
 
     static int run(void* arg) {
         Wallpapers* w = (Wallpapers*)arg;
+        svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1U << 1);
         while (true) {
             SDL_LockMutex(w->mtx);
             while (!w->wanted && !SDL_AtomicGet(&w->quit)) SDL_CondWait(w->cond, w->mtx);
@@ -1794,22 +1796,126 @@ static void applyArt() {
     gJob.start();
 }
 
-static std::map<u64, SDL_Texture*> gLogos;
-static void dropLogo(u64 id) {
-    auto it = gLogos.find(id);
-    if (it == gLogos.end()) return;
-    if (it->second) SDL_DestroyTexture(it->second);
-    gLogos.erase(it);
-}
-static SDL_Texture* logoFor(const Item& g) {
-    auto it = gLogos.find(g.id);
-    if (it != gLogos.end()) return it->second;
-    if (gLogos.size() >= 8) dropLogo(gLogos.begin()->first);
-    SDL_Surface* sf = shrink(IMG_Load((std::string(MEDIA_DIR "/") + titleHex(g.id) + "/logo.png").c_str()), 520);
-    SDL_Texture* t = sf ? textureFromSurface(sf) : nullptr;
-    if (sf) SDL_FreeSurface(sf);
-    return gLogos[g.id] = t;
-}
+// Logos: decodificados em uma thread separada para nao travar a navegacao
+struct Logos {
+    static const size_t MAX = 6;
+    struct Entry { SDL_Texture* tex; u32 used; };
+    SDL_Thread* thread = nullptr;
+    SDL_mutex* mtx = nullptr;
+    SDL_cond* cond = nullptr;
+    // protegidos por mtx
+    bool quit = false;
+    u64 wanted = 0, done = 0, busy = 0;
+    bool hasDone = false;
+    SDL_Surface* surf = nullptr;
+    u32 gen = 0, doneGen = 0;
+    // somente thread principal
+    std::map<u64, Entry> cache;
+
+    static int run(void* arg) {
+        Logos* l = (Logos*)arg;
+        svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1U << 1);  // fora do nucleo da interface
+        SDL_LockMutex(l->mtx);
+        while (true) {
+            while (!l->quit && (!l->wanted || l->hasDone)) SDL_CondWait(l->cond, l->mtx);
+            if (l->quit) break;
+            u64 id = l->wanted;
+            u32 g = l->gen;
+            l->wanted = 0;
+            l->busy = id;
+            SDL_UnlockMutex(l->mtx);
+            std::string p = std::string(MEDIA_DIR "/") + titleHex(id) + "/logo.png";
+            SDL_Surface* s = fileExists(p) ? shrink(IMG_Load(p.c_str()), 420) : nullptr;
+            SDL_LockMutex(l->mtx);
+            l->busy = 0;
+            l->done = id;
+            l->doneGen = g;
+            l->surf = s;
+            l->hasDone = true;
+        }
+        SDL_UnlockMutex(l->mtx);
+        return 0;
+    }
+
+    void init() {
+        mtx = SDL_CreateMutex();
+        cond = SDL_CreateCond();
+        thread = SDL_CreateThreadWithStackSize(run, "logos", 256 * 1024, this);
+    }
+
+    // true = ja sabemos a resposta (tex pode ser nulo se o jogo nao tem logo)
+    bool get(u64 id, SDL_Texture*& tex) {
+        tex = nullptr;
+        auto it = cache.find(id);
+        if (it == cache.end()) return false;
+        it->second.used = gFrame;
+        tex = it->second.tex;
+        return true;
+    }
+
+    void request(u64 id) {
+        if (!thread || cache.count(id)) return;
+        SDL_LockMutex(mtx);
+        if (busy != id && !(hasDone && done == id)) {
+            wanted = id;
+            SDL_CondSignal(cond);
+        }
+        SDL_UnlockMutex(mtx);
+    }
+
+    void poll() {
+        if (!thread) return;
+        SDL_LockMutex(mtx);
+        bool got = hasDone;
+        u64 id = done;
+        SDL_Surface* s = surf;
+        bool stale = doneGen != gen;
+        hasDone = false;
+        surf = nullptr;
+        SDL_CondSignal(cond);
+        SDL_UnlockMutex(mtx);
+        if (!got) return;
+        if (!stale && !cache.count(id)) {
+            if (cache.size() >= MAX) {  // descarta o usado ha mais tempo
+                auto old = cache.begin();
+                for (auto i = cache.begin(); i != cache.end(); ++i)
+                    if (i->second.used < old->second.used) old = i;
+                if (old->second.tex) SDL_DestroyTexture(old->second.tex);
+                cache.erase(old);
+            }
+            cache[id] = {textureFromSurface(s), gFrame};
+        }
+        if (s) SDL_FreeSurface(s);
+    }
+
+    void drop(u64 id) {
+        if (mtx) {
+            SDL_LockMutex(mtx);
+            gen++;  // invalida leitura em andamento
+            SDL_UnlockMutex(mtx);
+        }
+        auto it = cache.find(id);
+        if (it == cache.end()) return;
+        if (it->second.tex) SDL_DestroyTexture(it->second.tex);
+        cache.erase(it);
+    }
+
+    void shutdown() {
+        if (thread) {
+            SDL_LockMutex(mtx);
+            quit = true;
+            SDL_CondSignal(cond);
+            SDL_UnlockMutex(mtx);
+            SDL_WaitThread(thread, nullptr);
+        }
+        if (surf) SDL_FreeSurface(surf);
+        for (auto& e : cache)
+            if (e.second.tex) SDL_DestroyTexture(e.second.tex);
+        if (cond) SDL_DestroyCond(cond);
+        if (mtx) SDL_DestroyMutex(mtx);
+    }
+};
+static Logos gLogos;
 
 static void pollJob() {
     if (!gJob.finished()) return;
@@ -1827,7 +1933,7 @@ static void pollJob() {
         if (gJob.hero) removeBackgrounds(dir);
         else remove(final.c_str());
         rename(gJob.dest.c_str(), final.c_str());
-        if (gJob.logo) dropLogo(it.id);
+        if (gJob.logo) gLogos.drop(it.id);
         else if (gJob.hero) gWalls.invalidate(it.id, app.bgCur, app.bgPrev);
         else {
             if (app.bgCur == it.blur) app.bgCur = nullptr;
@@ -1960,7 +2066,7 @@ static void runAction(Action a, int arg) {
                 removeBackgrounds(dir);
                 remove((dir + "/cover.png").c_str());
                 remove((dir + "/logo.png").c_str());
-                dropLogo(g->id);
+                gLogos.drop(g->id);
                 gWalls.invalidate(g->id, app.bgCur, app.bgPrev);
                 if (app.bgCur == g->blur) app.bgCur = nullptr;
                 if (app.bgPrev == g->blur) app.bgPrev = nullptr;
@@ -2257,6 +2363,19 @@ static void update(float dt) {
     }
 
     pollJob();
+    gLogos.poll();
+    if (app.screen == SCR_HOME && !gTheme && !app.grid && current()) {
+        // carrega o logo atual e depois os vizinhos, um de cada vez
+        const int order[3] = {app.game, app.game + 1, app.game - 1};
+        for (int i : order) {
+            if (i < 0 || i >= (int)gView.size()) continue;
+            SDL_Texture* t;
+            if (!gLogos.get(gItems[gView[i]].id, t)) {
+                gLogos.request(gItems[gView[i]].id);
+                break;
+            }
+        }
+    }
     gWalls.poll(app.bgCur, app.bgPrev);
     Item* g = current();
     SDL_Texture* want = nullptr;
@@ -2266,7 +2385,7 @@ static void update(float dt) {
         if (app.screen == SCR_HOME && !gTheme && app.selTime > 0.25f) gWalls.request(g->id);
         want = gWalls.get(g->id);
         // mantem o fundo anterior enquanto o novo carrega (evita o "pisca")
-        if (!want) want = (app.bgCur && !gWalls.failedAt.count(g->id)) ? app.bgCur : g->blur;
+        if (!want) want = (app.bgCur && app.selTime < 0.5f && !gWalls.failedAt.count(g->id)) ? app.bgCur : g->blur;
     }
     if (want != app.bgCur) {
         app.bgPrev = app.bgCur;
@@ -2538,9 +2657,11 @@ static void renderDetails() {
     float in = clampf(app.selTime * 3.5f, 0.15f, 1);
 
     if (g.kind == K_LIBRARY) return;
-    SDL_Texture* logo = app.selTime > 0.2f ? logoFor(g) : nullptr;
-    SDL_FRect box = {64 - 30 * (1 - in), 330 + shift, 420, 150};
-    if (logo) drawFit(logo, box, (int)(255 * in));
+    SDL_Texture* logo = nullptr;
+    bool known = gLogos.get(g.id, logo);
+    SDL_FRect box = {64, 330 + shift, 420, 150};
+    if (logo) drawFit(logo, box, 255);
+    else if (!known) drawText(ellipsize(g.name, 40, true, 620), box.x, box.y + 90, 40, WHITE, 0, true);
     else if (g.icon) fillRounded({box.x, box.y + 14, 136, 136}, 18, rgba(255, 255, 255, (int)(255 * in)), g.icon, coverUV(g.icon, 136, 136));
 
     bool fp = app.focus == FOCUS_BUTTONS && app.buttonSel == 0;
@@ -2887,6 +3008,7 @@ int main(int argc, char** argv) {
         loadRecent();
         loadConfig();
         gAudio.init();
+        gLogos.init();
         static AppletHookCookie cookie;
         appletHook(&cookie, onApplet, nullptr);
         gWalls.init(curlOk);
@@ -2934,6 +3056,7 @@ int main(int argc, char** argv) {
         if (r.surf) SDL_FreeSurface(r.surf);
     freeArt();
     showAlbum(-1);
+    gLogos.shutdown();
     gWalls.shutdown();
     gAudio.shutdown();
     for (auto& g : gItems) {
