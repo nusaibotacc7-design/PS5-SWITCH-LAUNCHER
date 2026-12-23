@@ -1,1 +1,41 @@
-
+{
+	"name": "qlaunch",
+	"title_id": "0x0100000000001000",
+	"main_thread_stack_size": "0x00100000",
+	"main_thread_priority": 44,
+	"default_cpu_id": 0,
+	"process_category": 1,
+	"is_retail": true,
+	"pool_partition": 2,
+	"is_64_bit": true,
+	"address_space_type": 3,
+	"filesystem_access": {
+		"permissions": "0xffffffffffffffff"
+	},
+	"service_access": [
+		"acc:aa", "acc:su", "am:sys", "apm", "apm:am", "appletAE", "audout:u", "audren:u",
+		"bpc", "bsd:u", "bsdcfg", "btdrv", "btm", "btm:u", "caps:su", "caps:u", "csrng",
+		"fsp-srv", "hid", "hid:sys", "lbl", "mii:u", "nifm:a", "nifm:s", "nifm:u",
+		"ns:am2", "ns:dev", "ns:su", "ns:vm", "pdm:qry", "pl:u", "pgl", "psc:m",
+		"psm", "set", "set:sys", "sfdnsres", "spsm", "ssl", "time:u", "vi:m"
+	],
+	"kernel_capabilities": [
+		{
+			"type": "kernel_flags",
+			"value": {
+				"highest_thread_priority": 63,
+				"lowest_thread_priority": 24,
+				"lowest_cpu_id": 0,
+				"highest_cpu_id": 3
+			}
+		},
+		{
+			"type": "min_kernel_version",
+			"value": "0x0030"
+		},
+		{
+			"type": "handle_table_size",
+			"value": 512
+		}
+	]
+}
