@@ -862,8 +862,8 @@ struct Wallpapers {
         if (!s) return nullptr;
         SDL_Surface* conv = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_RGBA32, 0);
         SDL_FreeSurface(s);
-        if (!conv || (conv->w <= 1280 && conv->h <= 720)) return conv;
-        float k = std::max(1280.0f / conv->w, 720.0f / conv->h);
+        if (!conv || (conv->w <= 960 && conv->h <= 540)) return conv;
+        float k = std::max(960.0f / conv->w, 540.0f / conv->h);
         if (k >= 1.0f) return conv;
         SDL_Surface* out = SDL_CreateRGBSurfaceWithFormat(0, (int)(conv->w * k), (int)(conv->h * k), 32, SDL_PIXELFORMAT_RGBA32);
         if (!out) return conv;
@@ -958,7 +958,7 @@ struct Wallpapers {
             }
             textures[r.first] = t;
             order.push_back(r.first);
-            for (size_t i = 0; order.size() > 6 && i < order.size();) {
+            for (size_t i = 0; order.size() > 3 && i < order.size();) {
                 SDL_Texture* v = textures[order[i]];
                 if (v == cur || v == prev) {
                     i++;
@@ -1424,6 +1424,7 @@ struct App {
     std::string toast;
     float toastTime = 0;
     float launchTime = 0;
+    bool launchSent = false;
 
     void showToast(const std::string& s) {
         toast = s;
@@ -1569,9 +1570,8 @@ static void launchGame() {
         if (envHasNextLoad() && R_SUCCEEDED(envSetNextLoad(g->path.c_str(), args.c_str()))) app.running = false;
         else app.showToast("Este modo não permite abrir homebrews");
     } else {
-        Result rc = appletRequestLaunchApplication(g->id, nullptr);
-        if (R_SUCCEEDED(rc)) { addRecent(g->key); app.launchTime = 0.001f; }
-        else app.showToast(format("Não foi possível iniciar o jogo (0x%X)", rc));
+        app.launchTime = 0.001f;
+        app.launchSent = false;
     }
 }
 
@@ -1728,6 +1728,14 @@ static void pollJob() {
     }
 }
 
+static void addUser() {
+    Result rc = pselShowUserCreator();
+    if (R_FAILED(rc)) { app.showToast(format("Criar usuário: erro 0x%X", rc)); return; }
+    loadProfiles();
+    app.activeProfile = 0;
+    app.profileSel = (int)gProfiles.size();
+}
+
 static void runAction(Action a, int arg) {
     Item* g = current();
     int sel = app.menu.sel;
@@ -1771,12 +1779,14 @@ static void runAction(Action a, int arg) {
         case ACT_CONTROLLERS: {
             HidLaControllerSupportArg arg2;
             hidLaCreateControllerSupportArg(&arg2);
-            hidLaShowControllerSupport(nullptr, &arg2);
+            arg2.hdr.enable_single_mode = 0;  // com 1, o applet pode retornar sem abrir a tela
+            Result rc = hidLaShowControllerSupport(nullptr, &arg2);
+            if (R_FAILED(rc)) app.showToast(format("Controles: erro 0x%X", rc));
             break;
         }
         case ACT_MII: miiLaShowMiiEdit(MiiSpecialKeyCode_Normal); break;
         case ACT_NEWUSER:
-            if (R_SUCCEEDED(pselShowUserCreator())) { loadProfiles(); app.activeProfile = 0; }
+            addUser();
             break;
         case ACT_POWER: openPowerMenu(); break;
         case ACT_NET: {
@@ -1960,11 +1970,7 @@ static void handleInput(u64 k) {
         if (a) {
             gAudio.play(SFX_SELECT);
             if (app.profileSel == 0) {
-                if (R_SUCCEEDED(pselShowUserCreator())) {
-                    loadProfiles();
-                    app.activeProfile = 0;
-                    app.profileSel = (int)gProfiles.size();
-                }
+                addUser();
             } else {
                 app.activeProfile = app.profileSel - 1;
                 app.screen = SCR_HOME;
@@ -2056,6 +2062,16 @@ static void update(float dt) {
 
     if (app.launchTime > 0) {
         app.launchTime += dt;
+        Item* l = current();
+        if (l && !app.launchSent && app.launchTime > 0.9f) {
+            app.launchSent = true;
+            Result rc = appletRequestLaunchApplication(l->id, nullptr);
+            if (R_SUCCEEDED(rc)) addRecent(l->key);
+            else {
+                app.launchTime = 0;
+                app.showToast(format("Não foi possível iniciar o jogo (0x%X)", rc));
+            }
+        }
         if (app.launchTime > 8.0f) {
             app.launchTime = 0;
             app.showToast("O sistema não iniciou o jogo");
@@ -2071,7 +2087,8 @@ static void update(float dt) {
         // espera a selecao estabilizar antes de buscar
         if (app.screen == SCR_HOME && app.selTime > 0.25f) gWalls.request(g->id);
         want = gWalls.get(g->id);
-        if (!want) want = g->blur;
+        // mantem o fundo anterior enquanto o novo carrega (evita o "pisca")
+        if (!want) want = (app.bgCur && !gWalls.failedAt.count(g->id)) ? app.bgCur : g->blur;
     }
     if (want != app.bgCur) {
         app.bgPrev = app.bgCur;
@@ -2149,7 +2166,9 @@ static void renderProfiles() {
         if (i == 0) {
             fillCircle(x, y, r, rgba(255, 255, 255, sel ? 60 : 30));
             strokeCircle(x, y, r, 1.5f, rgba(255, 255, 255, 90));
-            iconPlus(x, y, r * 0.3f, WHITE);
+            fillCircle(x - r * 0.12f, y - r * 0.2f, r * 0.2f, WHITE);
+            fillRounded({x - r * 0.48f, y + r * 0.08f, r * 0.72f, r * 0.36f}, r * 0.18f, WHITE);
+            iconPlus(x + r * 0.42f, y - r * 0.12f, r * 0.16f, WHITE);
         } else {
             drawAvatar(gProfiles[i - 1], x, y, r, sel ? 1.0f : 0.72f);
             if (sel) iconPad(x, y - r - 42 + std::sin(gTime * 2.4f) * 3, WHITE);
@@ -2466,9 +2485,15 @@ static void renderOverlays() {
         drawText(app.toast, r.x + 24, r.y + 10, 20, withAlpha(WHITE, a));
     }
     if (app.launchTime > 0 && current()) {
-        shade((int)(clampf(app.launchTime * 2.5f, 0, 1) * 235));
-        drawCard(*current(), {540, 230, 200, 200}, 28, 1.0f);
-        drawText("Iniciando...", SCREEN_W / 2, 468, 26, GOLD, 1);
+        const Item& g = *current();
+        SDL_Texture* t = gWalls.get(g.id) ? gWalls.get(g.id) : g.blur;
+        float k = clampf(app.launchTime / 0.9f, 0, 1);
+        shade((int)(clampf(k * 3, 0, 1) * 255));
+        if (t) {
+            float z = 1.0f + 0.08f * k * k;
+            SDL_FRect r = {SCREEN_W * (1 - z) / 2, SCREEN_H * (1 - z) / 2, SCREEN_W * z, SCREEN_H * z};
+            fillRounded(r, 0.5f, rgba(255, 255, 255, (int)(255 * clampf(k * 2, 0, 1))), t, coverUV(t, SCREEN_W, SCREEN_H));
+        }
     }
     if (app.fade > 0) shade((int)(app.fade * app.fade * 255));
 }
