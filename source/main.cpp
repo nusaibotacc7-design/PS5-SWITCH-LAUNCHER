@@ -8,7 +8,6 @@
 #include <SDL_ttf.h>
 #include <SDL_mixer.h>
 #include <curl/curl.h>
-#include <zlib.h>
 
 #include <algorithm>
 #include <cinttypes>
@@ -485,35 +484,12 @@ static void loadProfiles() {
     }
 }
 
-// Nome/publicadora, inclusive titulos com NACP comprimido (firmware 21+)
+// Nome e publicadora no idioma do sistema
 static void readTitle(NacpStruct& nacp, std::string& name, std::string& author) {
-    std::vector<NacpLanguageEntry> buf;
     NacpLanguageEntry* e = nullptr;
-    if (nacp.titles_data_format == 1) {
-        buf.resize(32);
-        std::memset(buf.data(), 0, buf.size() * sizeof(NacpLanguageEntry));
-        z_stream z;
-        std::memset(&z, 0, sizeof(z));
-        if (inflateInit2(&z, -15) == Z_OK) {
-            z.next_in = nacp.lang_data.compressed_data.buffer;
-            z.avail_in = std::min<u32>(nacp.lang_data.compressed_data.buffer_size, sizeof(nacp.lang_data.compressed_data.buffer));
-            z.next_out = (Bytef*)buf.data();
-            z.avail_out = (uInt)(buf.size() * sizeof(NacpLanguageEntry));
-            inflate(&z, Z_FINISH);
-            inflateEnd(&z);
-        }
-        const int pref[4] = {15, 10, 0, 1};  // PT-BR, PT, EN-US, EN-GB
-        for (int i = 0; i < 4 && !e; i++)
-            if (buf[pref[i]].name[0]) e = &buf[pref[i]];
-        for (int i = 0; i < 32 && !e; i++)
-            if (buf[i].name[0]) e = &buf[i];
-    } else if (R_FAILED(nacpGetLanguageEntry(&nacp, &e))) {
-        e = nullptr;
-    }
-    if (e) {
-        name = std::string(e->name, strnlen(e->name, sizeof(e->name)));
-        author = std::string(e->author, strnlen(e->author, sizeof(e->author)));
-    }
+    if (R_FAILED(nacpGetLanguageEntry(&nacp, &e)) || !e) return;
+    name = std::string(e->name, strnlen(e->name, sizeof(e->name)));
+    author = std::string(e->author, strnlen(e->author, sizeof(e->author)));
 }
 
 static SDL_Texture* makeBlur(SDL_Surface* src) {
