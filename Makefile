@@ -65,7 +65,7 @@ $(BUILD):
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
 clean:
-	@rm -rf $(BUILD) $(TARGET).nro $(TARGET).nacp $(TARGET).elf
+	@rm -rf $(BUILD) $(TARGET).nro $(TARGET).nacp $(TARGET).elf $(TOPDIR)/exefs.nsp $(TOPDIR)/romfs/qlaunch
 
 else
 
@@ -73,8 +73,17 @@ else
 
 all: $(OUTPUT).nro
 
-$(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp
+$(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp $(TOPDIR)/exefs.nsp
 $(OUTPUT).elf: $(OFILES)
+
+$(TOPDIR)/exefs.nsp: $(OUTPUT).elf $(TOPDIR)/qlaunch.json $(TOPDIR)/toolbox.json
+	@mkdir -p $(BUILD)/exefs $(TOPDIR)/romfs/qlaunch
+	@elf2nso $(OUTPUT).elf $(BUILD)/exefs/main
+	@npdmtool $(TOPDIR)/qlaunch.json $(BUILD)/exefs/main.npdm
+	@build_pfs0 $(BUILD)/exefs $(TOPDIR)/exefs.nsp
+	@cp $(TOPDIR)/exefs.nsp $(TOPDIR)/romfs/qlaunch/exefs.nsp
+	@cp $(TOPDIR)/toolbox.json $(TOPDIR)/romfs/qlaunch/toolbox.json
+	@echo built ... exefs.nsp
 
 -include $(DEPSDIR)/*.d
 
