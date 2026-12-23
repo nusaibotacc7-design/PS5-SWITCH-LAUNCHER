@@ -176,7 +176,7 @@ static void removeMediaFiles(const std::string& dir, const char* stem) {
 // ============================================================================
 static void roundedPath(const SDL_FRect& r, float rad, std::vector<SDL_FPoint>& pts, std::vector<SDL_FPoint>& nrm) {
     rad = clampf(rad, 0.5f, std::min(r.w, r.h) * 0.5f);
-    const int seg = rad > 30 ? 24 : (rad > 8 ? 10 : 4);
+    const int seg = rad > 30 ? 12 : (rad > 8 ? 6 : 3);
     const float cx[4] = {r.x + r.w - rad, r.x + rad, r.x + rad, r.x + r.w - rad};
     const float cy[4] = {r.y + r.h - rad, r.y + r.h - rad, r.y + rad, r.y + rad};
     pts.clear();
@@ -267,13 +267,10 @@ static void strokeCircle(float cx, float cy, float r, float th, SDL_Color c) {
 
 static void glowBorder(SDL_FRect r, float rad, float alpha) {
     float pulse = 0.5f + 0.5f * std::sin(gTime * 3.2f);
-    for (int i = 4; i >= 1; i--) {
-        float e = 3.0f + i * 2.0f;
-        SDL_FRect g = {r.x - e, r.y - e, r.w + e * 2, r.h + e * 2};
-        strokeRounded(g, rad + e, 2.0f, rgba(190, 215, 255, (int)((34 - i * 7) * (0.4f + pulse) * alpha)));
-    }
+    SDL_FRect g = {r.x - 7.0f, r.y - 7.0f, r.w + 14.0f, r.h + 14.0f};
+    strokeRounded(g, rad + 7.0f, 3.0f, rgba(190, 215, 255, (int)((28 + 20 * pulse) * alpha)));
     SDL_FRect b = {r.x - 4, r.y - 4, r.w + 8, r.h + 8};
-    strokeRounded(b, rad + 4, 2.5f, rgba(255, 255, 255, (int)((180 + 75 * pulse) * alpha)));
+    strokeRounded(b, rad + 4, 2.5f, rgba(255, 255, 255, (int)((185 + 70 * pulse) * alpha)));
 }
 
 static void line(float x1, float y1, float x2, float y2, float th, SDL_Color c) {
@@ -402,50 +399,102 @@ struct Audio {
     Mix_Chunk* ambient = nullptr;
     Mix_Music* music = nullptr;
 
-    struct Note { float freq, start, dur, amp, decay; };
+    struct Note {
+        float freq, freqEnd, start, dur, amp, decay, attack, harm2, air;
+        Note(float f, float st, float d, float a, float dec)
+            : freq(f), freqEnd(f), start(st), dur(d), amp(a), decay(dec), attack(0.004f), harm2(0.24f), air(0.0f) {}
+        Note(float f, float fe, float st, float d, float a, float dec, float att, float h2, float ar)
+            : freq(f), freqEnd(fe), start(st), dur(d), amp(a), decay(dec), attack(att), harm2(h2), air(ar) {}
+    };
 
-    void synth(std::vector<Sint16>& out, float length, const std::vector<Note>& notes) {
+    void synth(std::vector<Sint16>& out, float length, const std::vector<Note>& notes,
+               float cutoffHz = 3600.0f, float delaySec = 0.055f, float delayGain = 0.22f, bool stereoSpread = false) {
         int frames = (int)(length * rate);
-        std::vector<float> mix(frames, 0.0f);
-        for (const Note& n : notes) {
+        std::vector<float> mixL(frames, 0.0f), mixR(frames, 0.0f);
+        u32 rng = 0x5A17C3E1U;
+        auto noise = [&]() -> float {
+            rng = rng * 1664525U + 1013904223U;
+            return ((float)((rng >> 9) & 0xFFFF) / 32768.0f) - 1.0f;
+        };
+        for (size_t ni = 0; ni < notes.size(); ni++) {
+            const Note& n = notes[ni];
             int s0 = (int)(n.start * rate);
             int len = (int)(n.dur * rate);
+            float phase = 0.0f;
+            float lpAir = 0.0f;
+            float pan = stereoSpread ? (ni % 2 == 0 ? 0.85f : 1.0f) : 1.0f;
+            float panR = stereoSpread ? (ni % 2 == 0 ? 1.0f : 0.85f) : 1.0f;
             for (int i = 0; i < len && s0 + i < frames; i++) {
                 float t = (float)i / rate;
-                float env = std::min(1.0f, t / 0.004f) * std::exp(-t * n.decay) * std::min(1.0f, (n.dur - t) / 0.02f);
-                float w = 2 * PI_F * n.freq * t;
-                // fundamental + parciais suaves = timbre "vitreo"
-                float s = std::sin(w) + 0.28f * std::sin(w * 2.0f) * std::exp(-t * n.decay) + 0.12f * std::sin(w * 2.76f) * std::exp(-t * n.decay * 2);
-                mix[s0 + i] += s * env * n.amp;
+                float u = clampf(t / std::max(0.001f, n.dur), 0.0f, 1.0f);
+                float att = std::min(1.0f, t / std::max(0.001f, n.attack));
+                att = att * att * (3.0f - 2.0f * att);
+                float rel = std::min(1.0f, (n.dur - t) / std::min(0.04f, n.dur * 0.4f));
+                float env = att * std::exp(-t * n.decay) * rel;
+                float f = n.freq + (n.freqEnd - n.freq) * (1.0f - std::exp(-u * 5.0f));
+                phase += 2.0f * PI_F * f / rate;
+                float s = std::sin(phase)
+                        + n.harm2 * std::sin(phase * 2.0f) * std::exp(-t * n.decay * 1.15f)
+                        + n.harm2 * 0.30f * std::sin(phase * 3.0f) * std::exp(-t * n.decay * 2.0f);
+                if (n.air > 0.0f) {
+                    float a = clampf(2.0f * PI_F * 1800.0f / rate, 0.02f, 0.35f);
+                    lpAir += (noise() - lpAir) * a;
+                    s += lpAir * n.air * std::sin(u * PI_F);
+                }
+                float sample = s * env * n.amp;
+                mixL[s0 + i] += sample * pan;
+                mixR[s0 + i] += sample * panR;
             }
         }
-        // eco curto para dar ambiencia
-        int delay = (int)(0.055f * rate);
-        for (int i = delay; i < frames; i++) mix[i] += mix[i - delay] * 0.22f;
+        // filtro passa-baixa suave (remove brilho metalico / agudo estridente)
+        float alpha = clampf(2.0f * PI_F * cutoffHz / rate, 0.02f, 0.95f);
+        float lpL = 0.0f, lpR = 0.0f;
+        for (int i = 0; i < frames; i++) {
+            lpL += (mixL[i] - lpL) * alpha;
+            lpR += (mixR[i] - lpR) * alpha;
+            mixL[i] = lpL;
+            mixR[i] = lpR;
+        }
+        // eco curto estereo suave
+        int dL = (int)(delaySec * rate);
+        int dR = (int)(delaySec * (stereoSpread ? 1.24f : 1.0f) * rate);
+        if (delayGain > 0.0f) {
+            for (int i = dL; i < frames; i++) mixL[i] += mixL[i - dL] * delayGain;
+            for (int i = dR; i < frames; i++) mixR[i] += mixR[i - dR] * delayGain;
+        }
         out.resize(frames * channels);
         for (int i = 0; i < frames; i++) {
-            Sint16 v = (Sint16)(clampf(mix[i], -1, 1) * 32000);
-            for (int c = 0; c < channels; c++) out[i * channels + c] = v;
+            Sint16 vL = (Sint16)(clampf(mixL[i], -1, 1) * 32000);
+            Sint16 vR = (Sint16)(clampf(mixR[i], -1, 1) * 32000);
+            out[i * channels] = vL;
+            if (channels > 1) out[i * channels + 1] = vR;
+            for (int c = 2; c < channels; c++) out[i * channels + c] = vL;
         }
     }
 
-    // Pad ambiente em loop perfeito (frequencias com ciclos inteiros)
+    // Pad ambiente quente estilo PS5 em loop perfeito (ciclos inteiros)
     void synthAmbient() {
-        const float len = 12.0f;
+        const float len = 16.0f;
         int frames = (int)(len * rate);
         ambientPcm.resize(frames * channels);
-        const float base[5] = {110.0f, 164.81f, 220.0f, 277.18f, 329.63f};
+        // Acorde etereo quente Fmaj9 (graves aveludados + quintas suaves)
+        const float base[5] = {87.31f, 130.81f, 164.81f, 196.00f, 246.94f};
         float f[5];
         for (int k = 0; k < 5; k++) f[k] = std::round(base[k] * len) / len;
+        float lp[2] = {0.0f, 0.0f};
+        const float lpAlpha = clampf(2.0f * PI_F * 680.0f / rate, 0.01f, 0.5f);
         for (int i = 0; i < frames; i++) {
             float t = (float)i / rate;
             for (int c = 0; c < channels; c++) {
-                float s = 0;
+                float s = 0.0f;
                 for (int k = 0; k < 5; k++) {
-                    float lfo = 0.6f + 0.4f * std::sin(2 * PI_F * t * (k + 1) / len + k * 1.7f + c * 0.9f);
-                    s += std::sin(2 * PI_F * f[k] * t) * lfo * (0.05f - k * 0.007f);
+                    float lfo = 0.58f + 0.42f * std::sin(2 * PI_F * t * (k + 1) / len + k * 1.4f + c * 1.05f);
+                    float w = 2 * PI_F * f[k] * t + (c == 1 ? 0.08f * k : 0.0f);
+                    s += (std::sin(w) + 0.14f * std::sin(w * 2.0f)) * lfo * (0.048f - k * 0.006f);
                 }
-                ambientPcm[i * channels + c] = (Sint16)(clampf(s, -1, 1) * 32000);
+                int ch = c < 2 ? c : 0;
+                lp[ch] += (s - lp[ch]) * lpAlpha;
+                ambientPcm[i * channels + c] = (Sint16)(clampf(lp[ch], -1, 1) * 32000);
             }
         }
     }
@@ -480,10 +529,26 @@ struct Audio {
             if (!chunk[SFX_BACK]) synth(pcm[SFX_BACK], 0.22f, {{494, 0, 0.1f, 0.2f, 24}, {330, 0.06f, 0.14f, 0.2f, 20}});
             if (!chunk[SFX_TAB]) synth(pcm[SFX_TAB], 0.2f, {{740, 0, 0.1f, 0.16f, 28}, {1110, 0.04f, 0.12f, 0.12f, 28}});
         } else if (s16) {
-            if (!chunk[SFX_MOVE]) synth(pcm[SFX_MOVE], 0.10f, {{1568, 0, 0.08f, 0.12f, 48}, {2349, 0.006f, 0.06f, 0.05f, 60}});
-            if (!chunk[SFX_SELECT]) synth(pcm[SFX_SELECT], 0.65f, {{523.25f, 0, 0.5f, 0.14f, 7}, {659.25f, 0.03f, 0.5f, 0.13f, 7}, {783.99f, 0.06f, 0.5f, 0.12f, 7}, {1046.5f, 0.09f, 0.52f, 0.11f, 8}});
-            if (!chunk[SFX_BACK]) synth(pcm[SFX_BACK], 0.3f, {{392.0f, 0, 0.18f, 0.2f, 16}, {261.63f, 0.05f, 0.22f, 0.22f, 14}});
-            if (!chunk[SFX_TAB]) synth(pcm[SFX_TAB], 0.35f, {{880, 0, 0.2f, 0.11f, 16}, {1318.5f, 0.05f, 0.24f, 0.11f, 14}});
+            // Timbre PS5: macio, filtrado, sem beeps agudos
+            if (!chunk[SFX_MOVE])
+                synth(pcm[SFX_MOVE], 0.075f,
+                      {Note(540.0f, 360.0f, 0.0f, 0.058f, 0.20f, 54.0f, 0.004f, 0.10f, 0.08f)},
+                      1650.0f, 0.018f, 0.08f, false);
+            if (!chunk[SFX_SELECT])
+                synth(pcm[SFX_SELECT], 0.52f,
+                      {Note(392.00f, 392.00f, 0.000f, 0.42f, 0.16f, 8.5f, 0.008f, 0.16f, 0.12f),
+                       Note(587.33f, 587.33f, 0.018f, 0.40f, 0.13f, 9.5f, 0.010f, 0.12f, 0.0f),
+                       Note(783.99f, 783.99f, 0.036f, 0.44f, 0.09f, 10.0f, 0.012f, 0.06f, 0.0f)},
+                      2400.0f, 0.065f, 0.24f, true);
+            if (!chunk[SFX_BACK])
+                synth(pcm[SFX_BACK], 0.20f,
+                      {Note(350.0f, 205.0f, 0.0f, 0.155f, 0.24f, 22.0f, 0.005f, 0.10f, 0.07f)},
+                      1150.0f, 0.032f, 0.12f, false);
+            if (!chunk[SFX_TAB])
+                synth(pcm[SFX_TAB], 0.26f,
+                      {Note(420.0f, 660.0f, 0.000f, 0.17f, 0.14f, 16.0f, 0.014f, 0.10f, 0.26f),
+                       Note(840.0f, 990.0f, 0.025f, 0.19f, 0.07f, 18.0f, 0.016f, 0.04f, 0.0f)},
+                      2100.0f, 0.048f, 0.18f, true);
         }
         if (s16) {
             for (int i = 0; i < SFX_COUNT; i++)
@@ -562,6 +627,7 @@ struct Item {
     int order = 0;
     bool hidden = false;
     SDL_Texture* icon = nullptr;
+    int iconW = 0, iconH = 0;
     SDL_Texture* blur = nullptr;   // fundo de reserva gerado a partir do icone
 };
 
@@ -686,6 +752,7 @@ static void loadIcon(Item& it, SDL_Surface* original = nullptr) {
     if (it.icon) SDL_DestroyTexture(it.icon);
     if (it.blur) SDL_DestroyTexture(it.blur);
     it.icon = it.blur = nullptr;
+    it.iconW = it.iconH = 0;
     SDL_Surface* icon = nullptr;
     std::string cover = findMediaFile(std::string(MEDIA_DIR "/") + titleHex(it.id), "cover");
     if (!cover.empty()) icon = IMG_Load(cover.c_str());
@@ -705,6 +772,7 @@ static void loadIcon(Item& it, SDL_Surface* original = nullptr) {
     icon = shrink(icon, 256);
     if (icon) {
         it.icon = textureFromSurface(icon);
+        if (it.icon) SDL_QueryTexture(it.icon, nullptr, nullptr, &it.iconW, &it.iconH);
         it.blur = makeBlur(icon);
         SDL_FreeSurface(icon);
     }
@@ -892,10 +960,9 @@ static void buildFull(int tab) {
 }
 
 // recorte central (cover) para preencher um destino sem distorcer
-static SDL_FRect coverUV(SDL_Texture* t, float dstW, float dstH) {
+static SDL_FRect coverUVDims(int w, int h, float dstW, float dstH) {
     SDL_FRect uv = {0, 0, 1, 1};
-    int w = 0, h = 0;
-    if (!t || SDL_QueryTexture(t, nullptr, nullptr, &w, &h) != 0 || w <= 0 || h <= 0) return uv;
+    if (w <= 0 || h <= 0 || dstW <= 0 || dstH <= 0) return uv;
     float src = (float)w / h, dst = dstW / dstH;
     if (src > dst) {
         uv.w = dst / src;
@@ -905,6 +972,11 @@ static SDL_FRect coverUV(SDL_Texture* t, float dstW, float dstH) {
         uv.y = (1 - uv.h) * 0.5f;
     }
     return uv;
+}
+static SDL_FRect coverUV(SDL_Texture* t, float dstW, float dstH) {
+    int w = 0, h = 0;
+    if (!t || SDL_QueryTexture(t, nullptr, nullptr, &w, &h) != 0) return {0, 0, 1, 1};
+    return coverUVDims(w, h, dstW, dstH);
 }
 
 // ============================================================================
@@ -1085,7 +1157,7 @@ struct Wallpapers {
             }
             textures[r.first] = t;
             order.push_back(r.first);
-            for (size_t i = 0; order.size() > 3 && i < order.size();) {
+            for (size_t i = 0; order.size() > 8 && i < order.size();) {
                 SDL_Texture* v = textures[order[i]];
                 if (v == cur || v == prev) {
                     i++;
@@ -1204,7 +1276,7 @@ static void drawParticles(float alpha) {
 }
 
 static void drawRibbon(float baseY, float amp, float freq, float speed, float thick, SDL_Color col) {
-    const int N = 80;
+    const int N = 40;
     static std::vector<SDL_Vertex> v;
     static std::vector<int> idx;
     v.clear();
@@ -1311,9 +1383,353 @@ static void drawAvatar(const Profile& p, float cx, float cy, float r, float alph
 }
 
 static std::string clockText() {
-    time_t now = time(nullptr);
-    struct tm* t = localtime(&now);
-    return t ? format("%02d:%02d", t->tm_hour, t->tm_min) : "--:--";
+    static Uint32 nextMs = 0;
+    static std::string cached = "--:--";
+    Uint32 nowMs = SDL_GetTicks();
+    if (nowMs >= nextMs) {
+        time_t now = time(nullptr);
+        struct tm* t = localtime(&now);
+        cached = t ? format("%02d:%02d", t->tm_hour, t->tm_min) : "--:--";
+        nextMs = nowMs + 1000;
+    }
+    return cached;
+}
+
+// ============================================================================
+//  QR Code puro C++17 (ISO/IEC 18004 Model 2, versoes 1-6, Byte Mode, EC-L)
+// ============================================================================
+struct QrCode {
+    int size = 0;
+    std::vector<uint8_t> mod;
+
+    bool at(int x, int y) const {
+        return x >= 0 && y >= 0 && x < size && y < size && mod[y * size + x] != 0;
+    }
+
+    static uint8_t gfMul(uint8_t a, uint8_t b) {
+        uint8_t r = 0;
+        for (int i = 0; i < 8; i++) {
+            if (b & 1) r ^= a;
+            bool hi = (a & 0x80) != 0;
+            a = (uint8_t)(a << 1);
+            if (hi) a ^= 0x1D;
+            b >>= 1;
+        }
+        return r;
+    }
+
+    static std::vector<uint8_t> rsEncode(const std::vector<uint8_t>& data, int ecLen) {
+        std::vector<uint8_t> gen(ecLen + 1, 0);
+        gen[0] = 1;
+        uint8_t root = 1;
+        for (int i = 0; i < ecLen; i++) {
+            for (int j = i + 1; j > 0; j--) gen[j] = (uint8_t)(gen[j] ^ gfMul(gen[j - 1], root));
+            root = gfMul(root, 2);
+        }
+        std::vector<uint8_t> rem(ecLen, 0);
+        for (uint8_t b : data) {
+            uint8_t f = (uint8_t)(b ^ rem[0]);
+            for (int j = 0; j < ecLen - 1; j++) rem[j] = (uint8_t)(rem[j + 1] ^ gfMul(gen[j + 1], f));
+            rem[ecLen - 1] = gfMul(gen[ecLen], f);
+        }
+        return rem;
+    }
+
+    static bool encode(const std::string& text, QrCode& out) {
+        struct VerInfo { int dataBytes, ecBytes, blocks, align; };
+        // EC Level L, versoes 1..6 (capacidade ate 134 bytes em Byte Mode)
+        static const VerInfo tbl[6] = {
+            {19, 7, 1, 0}, {34, 10, 1, 18}, {55, 15, 1, 22},
+            {80, 20, 1, 26}, {108, 26, 1, 30}, {136, 18, 2, 34}
+        };
+        int ver = 0;
+        for (int v = 1; v <= 6; v++) {
+            if ((int)text.size() + 2 <= tbl[v - 1].dataBytes) { ver = v; break; }
+        }
+        if (ver == 0) return false;
+        const VerInfo& vi = tbl[ver - 1];
+        const int sz = 17 + ver * 4;
+
+        // bitstream: mode 0100 (byte) + len (8 bits) + data + terminator + pad
+        std::vector<uint8_t> bits;
+        auto pushBits = [&](uint32_t v, int n) {
+            for (int i = n - 1; i >= 0; i--) bits.push_back((uint8_t)((v >> i) & 1));
+        };
+        pushBits(0x4, 4);
+        pushBits((uint32_t)text.size(), 8);
+        for (unsigned char ch : text) pushBits(ch, 8);
+        int capBits = vi.dataBytes * 8;
+        for (int i = 0; i < 4 && (int)bits.size() < capBits; i++) bits.push_back(0);
+        while (bits.size() % 8 != 0) bits.push_back(0);
+        std::vector<uint8_t> data;
+        for (size_t i = 0; i < bits.size(); i += 8) {
+            uint8_t b = 0;
+            for (int j = 0; j < 8; j++) b = (uint8_t)((b << 1) | bits[i + j]);
+            data.push_back(b);
+        }
+        const uint8_t pads[2] = {0xEC, 0x11};
+        for (int p = 0; (int)data.size() < vi.dataBytes; p++) data.push_back(pads[p & 1]);
+
+        int blkData = vi.dataBytes / vi.blocks;
+        std::vector<std::vector<uint8_t>> dBlocks(vi.blocks), eBlocks(vi.blocks);
+        for (int b = 0; b < vi.blocks; b++) {
+            dBlocks[b].assign(data.begin() + b * blkData, data.begin() + (b + 1) * blkData);
+            eBlocks[b] = rsEncode(dBlocks[b], vi.ecBytes);
+        }
+        std::vector<uint8_t> cw;
+        for (int i = 0; i < blkData; i++)
+            for (int b = 0; b < vi.blocks; b++) cw.push_back(dBlocks[b][i]);
+        for (int i = 0; i < vi.ecBytes; i++)
+            for (int b = 0; b < vi.blocks; b++) cw.push_back(eBlocks[b][i]);
+
+        std::vector<uint8_t> base(sz * sz, 0), isFunc(sz * sz, 0);
+        auto setMod = [&](int x, int y, bool dark, bool fn) {
+            if (x < 0 || y < 0 || x >= sz || y >= sz) return;
+            base[y * sz + x] = dark ? 1 : 0;
+            if (fn) isFunc[y * sz + x] = 1;
+        };
+        auto drawFinder = [&](int fx, int fy) {
+            for (int dy = -1; dy <= 7; dy++) {
+                for (int dx = -1; dx <= 7; dx++) {
+                    int x = fx + dx, y = fy + dy;
+                    if (x < 0 || y < 0 || x >= sz || y >= sz) continue;
+                    bool dark = (dx >= 0 && dx <= 6 && dy >= 0 && dy <= 6) &&
+                                (dx == 0 || dx == 6 || dy == 0 || dy == 6 ||
+                                 (dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4));
+                    setMod(x, y, dark, true);
+                }
+            }
+        };
+        drawFinder(0, 0);
+        drawFinder(sz - 7, 0);
+        drawFinder(0, sz - 7);
+        if (vi.align > 0) {
+            int ac = vi.align;
+            for (int dy = -2; dy <= 2; dy++) {
+                for (int dx = -2; dx <= 2; dx++) {
+                    int d = std::max(std::abs(dx), std::abs(dy));
+                    setMod(ac + dx, ac + dy, d != 1, true);
+                }
+            }
+        }
+        for (int i = 8; i < sz - 8; i++) {
+            setMod(i, 6, (i % 2) == 0, true);
+            setMod(6, i, (i % 2) == 0, true);
+        }
+        setMod(8, sz - 8, true, true);
+        // reserva areas de format info
+        for (int i = 0; i <= 8; i++) {
+            isFunc[8 * sz + i] = 1;
+            isFunc[i * sz + 8] = 1;
+        }
+        for (int i = 0; i < 8; i++) {
+            isFunc[8 * sz + (sz - 1 - i)] = 1;
+            isFunc[(sz - 1 - i) * sz + 8] = 1;
+        }
+
+        // posiciona bits em zigue-zague
+        size_t bitIdx = 0;
+        const size_t totalBits = cw.size() * 8;
+        bool up = true;
+        for (int rx = sz - 1; rx >= 1; rx -= 2) {
+            if (rx == 6) rx--;
+            for (int step = 0; step < sz; step++) {
+                int y = up ? (sz - 1 - step) : step;
+                for (int dx = 0; dx < 2; dx++) {
+                    int x = rx - dx;
+                    if (isFunc[y * sz + x]) continue;
+                    bool dark = false;
+                    if (bitIdx < totalBits) {
+                        dark = ((cw[bitIdx >> 3] >> (7 - (bitIdx & 7))) & 1) != 0;
+                        bitIdx++;
+                    }
+                    base[y * sz + x] = dark ? 1 : 0;
+                }
+            }
+            up = !up;
+        }
+
+        auto writeFmt = [&](std::vector<uint8_t>& grid, int mask) {
+            uint32_t fmt = (uint32_t)((1 << 3) | mask); // EC level L = 01
+            uint32_t rem = fmt << 10;
+            for (int i = 14; i >= 10; i--)
+                if ((rem >> i) & 1) rem ^= (0x537U << (i - 10));
+            uint32_t bits15 = ((fmt << 10) | rem) ^ 0x5412U;
+            for (int i = 0; i <= 5; i++) grid[8 * sz + i] = (uint8_t)((bits15 >> i) & 1);
+            grid[8 * sz + 7] = (uint8_t)((bits15 >> 6) & 1);
+            grid[8 * sz + 8] = (uint8_t)((bits15 >> 7) & 1);
+            grid[7 * sz + 8] = (uint8_t)((bits15 >> 8) & 1);
+            for (int i = 9; i < 15; i++) grid[(14 - i) * sz + 8] = (uint8_t)((bits15 >> i) & 1);
+            for (int i = 0; i < 8; i++) grid[8 * sz + (sz - 1 - i)] = (uint8_t)((bits15 >> i) & 1);
+            for (int i = 8; i < 15; i++) grid[(sz - 15 + i) * sz + 8] = (uint8_t)((bits15 >> i) & 1);
+        };
+
+        auto penalty = [&](const std::vector<uint8_t>& g) -> int {
+            int score = 0;
+            for (int y = 0; y < sz; y++) {
+                int run = 1;
+                for (int x = 1; x < sz; x++) {
+                    if (g[y * sz + x] == g[y * sz + x - 1]) run++;
+                    else { if (run >= 5) score += 3 + (run - 5); run = 1; }
+                }
+                if (run >= 5) score += 3 + (run - 5);
+            }
+            for (int x = 0; x < sz; x++) {
+                int run = 1;
+                for (int y = 1; y < sz; y++) {
+                    if (g[y * sz + x] == g[(y - 1) * sz + x]) run++;
+                    else { if (run >= 5) score += 3 + (run - 5); run = 1; }
+                }
+                if (run >= 5) score += 3 + (run - 5);
+            }
+            for (int y = 0; y < sz - 1; y++)
+                for (int x = 0; x < sz - 1; x++) {
+                    uint8_t c = g[y * sz + x];
+                    if (c == g[y * sz + x + 1] && c == g[(y + 1) * sz + x] && c == g[(y + 1) * sz + x + 1])
+                        score += 3;
+                }
+            return score;
+        };
+
+        int bestMask = 0, bestScore = 1 << 30;
+        std::vector<uint8_t> bestGrid;
+        for (int m = 0; m < 8; m++) {
+            std::vector<uint8_t> g = base;
+            for (int y = 0; y < sz; y++) {
+                for (int x = 0; x < sz; x++) {
+                    if (isFunc[y * sz + x]) continue;
+                    bool inv = false;
+                    switch (m) {
+                        case 0: inv = ((y + x) % 2) == 0; break;
+                        case 1: inv = (y % 2) == 0; break;
+                        case 2: inv = (x % 3) == 0; break;
+                        case 3: inv = ((y + x) % 3) == 0; break;
+                        case 4: inv = (((y / 2) + (x / 3)) % 2) == 0; break;
+                        case 5: inv = ((y * x) % 2 + (y * x) % 3) == 0; break;
+                        case 6: inv = ((((y * x) % 2) + ((y * x) % 3)) % 2) == 0; break;
+                        default: inv = ((((y + x) % 2) + ((y * x) % 3)) % 2) == 0; break;
+                    }
+                    if (inv) g[y * sz + x] ^= 1;
+                }
+            }
+            writeFmt(g, m);
+            int sc = penalty(g);
+            if (sc < bestScore) { bestScore = sc; bestMask = m; bestGrid.swap(g); }
+        }
+        (void)bestMask;
+        out.size = sz;
+        out.mod.swap(bestGrid);
+        return true;
+    }
+};
+
+static void drawQr(const QrCode& qr, float x, float y, float boxSize) {
+    fillRounded({x, y, boxSize, boxSize}, 12, WHITE);
+    if (qr.size <= 0) return;
+    const int quiet = 3;
+    int total = qr.size + quiet * 2;
+    float cell = boxSize / (float)total;
+    SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_NONE);
+    SDL_SetRenderDrawColor(gRen, 14, 16, 24, 255);
+    for (int my = 0; my < qr.size; my++) {
+        for (int mx = 0; mx < qr.size; mx++) {
+            if (!qr.at(mx, my)) continue;
+            SDL_FRect rc = {
+                x + (mx + quiet) * cell,
+                y + (my + quiet) * cell,
+                std::ceil(cell),
+                std::ceil(cell)
+            };
+            SDL_RenderFillRectF(gRen, &rc);
+        }
+    }
+    SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_BLEND);
+}
+
+static void iconDiscord(float x, float y, SDL_Color c) {
+    fillRounded({x - 13, y - 9, 26, 17}, 6, c);
+    SDL_Color hole = rgba(18, 20, 32, c.a);
+    fillCircle(x - 5.2f, y - 0.5f, 2.7f, hole);
+    fillCircle(x + 5.2f, y - 0.5f, 2.7f, hole);
+    line(x - 8.5f, y - 8.5f, x - 4.5f, y - 10.5f, 2.2f, c);
+    line(x + 8.5f, y - 8.5f, x + 4.5f, y - 10.5f, 2.2f, c);
+}
+
+static void iconSpeaker(float x, float y, SDL_Color c, bool muted = false) {
+    fillRounded({x - 10, y - 4, 6, 8}, 1.2f, c);
+    SDL_Vertex v[3] = {{{x - 5, y - 4}, c, {0, 0}}, {{x + 2, y - 9}, c, {0, 0}}, {{x + 2, y + 9}, c, {0, 0}}};
+    SDL_RenderGeometry(gRen, nullptr, v, 3, nullptr, 0);
+    if (muted) {
+        line(x + 5, y - 4, x + 11, y + 4, 2.0f, c);
+        line(x + 11, y - 4, x + 5, y + 4, 2.0f, c);
+    } else {
+        line(x + 6, y - 4, x + 6, y + 4, 2.0f, c);
+        line(x + 10, y - 6.5f, x + 10, y + 6.5f, 2.0f, c);
+    }
+}
+
+static void iconMusicNote(float x, float y, SDL_Color c) {
+    fillCircle(x - 4, y + 6, 3.8f, c);
+    line(x - 0.5f, y + 5, x - 0.5f, y - 8, 2.2f, c);
+    line(x - 0.5f, y - 8, x + 8, y - 5, 3.0f, c);
+}
+
+static void iconCube(float x, float y, SDL_Color c) {
+    float r = 10.0f;
+    line(x, y - r, x + r * 0.88f, y - r * 0.48f, 2.0f, c);
+    line(x + r * 0.88f, y - r * 0.48f, x + r * 0.88f, y + r * 0.48f, 2.0f, c);
+    line(x + r * 0.88f, y + r * 0.48f, x, y + r, 2.0f, c);
+    line(x, y + r, x - r * 0.88f, y + r * 0.48f, 2.0f, c);
+    line(x - r * 0.88f, y + r * 0.48f, x - r * 0.88f, y - r * 0.48f, 2.0f, c);
+    line(x - r * 0.88f, y - r * 0.48f, x, y - r, 2.0f, c);
+    line(x, y, x, y + r, 2.0f, c);
+    line(x, y, x + r * 0.88f, y - r * 0.48f, 2.0f, c);
+    line(x, y, x - r * 0.88f, y - r * 0.48f, 2.0f, c);
+}
+
+static void iconStorage(float x, float y, SDL_Color c) {
+    fillRounded({x - 10, y - 8, 20, 6.5f}, 3.0f, c);
+    fillRounded({x - 10, y - 0.5f, 20, 8.5f}, 2.5f, withAlpha(c, 0.72f));
+}
+
+static void iconUserBadge(float x, float y, SDL_Color c) {
+    fillRounded({x - 10, y - 10, 20, 20}, 4.0f, c);
+    SDL_Color d = rgba(18, 20, 32, c.a);
+    fillCircle(x - 3.8f, y - 2.2f, 1.9f, d);
+    fillCircle(x + 3.8f, y - 2.2f, 1.9f, d);
+    line(x - 4.0f, y + 4.0f, x + 4.0f, y + 4.0f, 2.0f, d);
+}
+
+static void iconSun(float x, float y, SDL_Color c) {
+    fillCircle(x, y, 5.2f, c);
+    for (int i = 0; i < 8; i++) {
+        float a = i * PI_F / 4;
+        line(x + std::cos(a) * 8.0f, y + std::sin(a) * 8.0f, x + std::cos(a) * 11.0f, y + std::sin(a) * 11.0f, 2.0f, c);
+    }
+}
+
+static void iconWifi(float x, float y, SDL_Color c) {
+    for (int k = 0; k < 4; k++)
+        fillRounded({x - 10 + k * 6.0f, y + 5 - k * 4.5f, 3.8f, 4 + k * 4.5f}, 1.0f, c);
+}
+
+static void iconKey(float x, float y, SDL_Color c) {
+    strokeCircle(x - 5, y, 5.5f, 2.1f, c);
+    line(x + 0.5f, y, x + 11, y, 2.1f, c);
+    line(x + 7, y, x + 7, y + 4.5f, 2.1f, c);
+    line(x + 10.5f, y, x + 10.5f, y + 3.5f, 2.1f, c);
+}
+
+static void iconBook(float x, float y, SDL_Color c) {
+    strokeRounded({x - 11, y - 8, 11, 16}, 2.0f, 2.0f, c);
+    strokeRounded({x, y - 8, 11, 16}, 2.0f, 2.0f, c);
+}
+
+static void iconSmallPad(float x, float y, SDL_Color c) {
+    fillRounded({x - 12, y - 6, 24, 12}, 5.0f, c);
+    SDL_Color d = rgba(18, 20, 32, c.a);
+    fillCircle(x - 6, y, 2.0f, d);
+    fillCircle(x + 6, y, 2.0f, d);
 }
 
 // ============================================================================
@@ -1552,6 +1968,201 @@ struct Job {
 static Job gJob;
 
 // ============================================================================
+//  Discord: QR Code (CardsNX-style) + token + validacao real via libcurl
+// ============================================================================
+struct Discord {
+    bool curlReady = false;
+    bool richPresence = true;
+    bool verifying = false;
+    bool connected = false;
+    bool hasCustomBridge = false;
+    std::string token;
+    std::string bridgeUrl;
+    std::string username;
+    std::string status = "Não conectado";
+    QrCode qr;
+    std::string qrText;
+
+    SDL_Thread* thread = nullptr;
+    SDL_mutex* mtx = nullptr;
+    SDL_atomic_t done, cancel;
+    // protegidos por mtx
+    bool resOk = false;
+    std::string resUser, resStatus, reqToken;
+
+    static std::string readTrimmedFile(const char* path) {
+        FILE* f = fopen(path, "r");
+        if (!f) return "";
+        char buf[512] = {0};
+        if (!fgets(buf, sizeof(buf), f)) buf[0] = 0;
+        fclose(f);
+        std::string s(buf);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
+        size_t st = 0;
+        while (st < s.size() && (s[st] == ' ' || s[st] == '\t')) st++;
+        return s.substr(st);
+    }
+
+    static bool writeTextFile(const char* path, const std::string& val) {
+        FILE* f = fopen(path, "w");
+        if (!f) return false;
+        bool ok = fputs(val.c_str(), f) >= 0;
+        return fclose(f) == 0 && ok;
+    }
+
+    void saveCfg() {
+        writeTextFile(BASE_DIR "/discord_cfg.txt", richPresence ? "1\n" : "0\n");
+    }
+
+    void rebuildQr() {
+        if (!bridgeUrl.empty()) {
+            qrText = bridgeUrl;
+            hasCustomBridge = true;
+        } else {
+            qrText = "https://discord.com/login";
+            hasCustomBridge = false;
+        }
+        QrCode::encode(qrText, qr);
+    }
+
+    static int verifyRun(void* arg) {
+        Discord* d = (Discord*)arg;
+        svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1U << 1);
+        std::string tok;
+        SDL_LockMutex(d->mtx);
+        tok = d->reqToken;
+        SDL_UnlockMutex(d->mtx);
+
+        bool ok = false;
+        std::string user, msg = "Falha ao validar token";
+        CURL* c = curl_easy_init();
+        if (c && !tok.empty()) {
+            std::string body;
+            curl_slist* h = nullptr;
+            h = curl_slist_append(h, ("Authorization: " + tok).c_str());
+            h = curl_slist_append(h, "Accept: application/json");
+            curl_easy_setopt(c, CURLOPT_URL, "https://discord.com/api/v9/users/@me");
+            curl_easy_setopt(c, CURLOPT_HTTPHEADER, h);
+            curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, memWrite);
+            curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
+            curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+            curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 5L);
+            curl_easy_setopt(c, CURLOPT_TIMEOUT, 12L);
+            curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+            curl_easy_setopt(c, CURLOPT_USERAGENT, "PS5Launcher/2.0");
+            curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+            curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, cancelCb);
+            curl_easy_setopt(c, CURLOPT_XFERINFODATA, &d->cancel);
+            long code = 0;
+            CURLcode rc = curl_easy_perform(c);
+            if (rc == CURLE_OK) curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+            curl_easy_cleanup(c);
+            curl_slist_free_all(h);
+
+            if (code == 200) {
+                const char* p = body.c_str();
+                JVal root = jsonParse(p);
+                const JVal* gn = root.get("global_name");
+                const JVal* un = root.get("username");
+                if (gn && !gn->str.empty() && gn->str != "null") user = gn->str;
+                else if (un && !un->str.empty()) user = un->str;
+                else user = "Discord";
+                ok = true;
+                msg = "Conectado como @" + (un && !un->str.empty() ? un->str : user);
+            } else if (code == 401) {
+                msg = "Token inválido ou expirado";
+            } else if (rc != CURLE_OK) {
+                msg = "Sem conexão com o Discord";
+            } else {
+                msg = format("Erro HTTP %ld ao conectar", code);
+            }
+        }
+        SDL_LockMutex(d->mtx);
+        d->resOk = ok;
+        d->resUser = user;
+        d->resStatus = msg;
+        SDL_UnlockMutex(d->mtx);
+        SDL_AtomicSet(&d->done, 1);
+        return 0;
+    }
+
+    void startVerify() {
+        if (!curlReady || token.empty() || thread) return;
+        SDL_AtomicSet(&done, 0);
+        SDL_AtomicSet(&cancel, 0);
+        SDL_LockMutex(mtx);
+        reqToken = token;
+        SDL_UnlockMutex(mtx);
+        verifying = true;
+        status = "Validando conta no Discord...";
+        thread = SDL_CreateThreadWithStackSize(verifyRun, "discord", 256 * 1024, this);
+    }
+
+    void init(bool curlOk) {
+        curlReady = curlOk;
+        mtx = SDL_CreateMutex();
+        SDL_AtomicSet(&done, 0);
+        SDL_AtomicSet(&cancel, 0);
+        std::string cfg = readTrimmedFile(BASE_DIR "/discord_cfg.txt");
+        if (cfg == "0") richPresence = false;
+        token = readTrimmedFile(BASE_DIR "/discord_token.txt");
+        bridgeUrl = readTrimmedFile(BASE_DIR "/discord_bridge.txt");
+        rebuildQr();
+        if (!token.empty()) {
+            status = "Token salvo (pressione A para validar)";
+            if (curlReady) startVerify();
+        }
+    }
+
+    void setToken(const std::string& newTok) {
+        token = newTok;
+        while (!token.empty() && (token.back() == ' ' || token.back() == '\n' || token.back() == '\r')) token.pop_back();
+        if (token.empty()) { disconnect(); return; }
+        writeTextFile(BASE_DIR "/discord_token.txt", token + "\n");
+        connected = false;
+        username.clear();
+        if (curlReady) startVerify();
+        else status = "Token salvo (sem rede para validar)";
+    }
+
+    void disconnect() {
+        if (thread) {
+            SDL_AtomicSet(&cancel, 1);
+            SDL_WaitThread(thread, nullptr);
+            thread = nullptr;
+        }
+        verifying = false;
+        connected = false;
+        token.clear();
+        username.clear();
+        remove(BASE_DIR "/discord_token.txt");
+        status = "Desconectado";
+    }
+
+    void poll() {
+        if (!thread || !SDL_AtomicGet(&done)) return;
+        SDL_WaitThread(thread, nullptr);
+        thread = nullptr;
+        verifying = false;
+        SDL_LockMutex(mtx);
+        connected = resOk;
+        username = resUser;
+        status = resStatus;
+        SDL_UnlockMutex(mtx);
+    }
+
+    void shutdown() {
+        if (thread) {
+            SDL_AtomicSet(&cancel, 1);
+            SDL_WaitThread(thread, nullptr);
+            thread = nullptr;
+        }
+        if (mtx) { SDL_DestroyMutex(mtx); mtx = nullptr; }
+    }
+};
+static Discord gDiscord;
+
+// ============================================================================
 //  Estado do aplicativo
 // ============================================================================
 enum Screen { SCR_PROFILES, SCR_HOME };
@@ -1559,7 +2170,8 @@ enum Focus { FOCUS_TOP, FOCUS_GAMES, FOCUS_BUTTONS, FOCUS_CARDS };
 enum Action {
     ACT_NONE, ACT_CLOSE, ACT_PLAY, ACT_SFX, ACT_MUSIC, ACT_CLEAR_CACHE, ACT_PROFILES, ACT_EXIT, ACT_SLEEP, ACT_SHUTDOWN,
     ACT_COVER, ACT_BACKGROUND, ACT_SRC_SGDB, ACT_SRC_LOCAL, ACT_RESTORE_ART, ACT_MOVE_TAB, ACT_MOVE_FIRST, ACT_RENAME,
-    ACT_HIDE, ACT_UNHIDE_ALL, ACT_KEY, ACT_BRIGHTNESS, ACT_CONTROLLERS, ACT_NET, ACT_MII, ACT_NEWUSER, ACT_POWER, ACT_THEME, ACT_COLOR, ACT_LOGO
+    ACT_HIDE, ACT_UNHIDE_ALL, ACT_KEY, ACT_BRIGHTNESS, ACT_CONTROLLERS, ACT_NET, ACT_MII, ACT_NEWUSER, ACT_POWER, ACT_THEME, ACT_COLOR, ACT_LOGO,
+    ACT_DISCORD
 };
 
 struct MenuItem { std::string label; Action action; int arg = 0; };
@@ -1609,6 +2221,9 @@ struct App {
     float toastTime = 0;
     float launchTime = 0;
     bool launchSent = false;
+    float settingsAnim = 0.0f;
+    float settingsEnter = 0.0f;
+    bool discordOpen = false;
 
     void showToast(const std::string& s) {
         toast = s;
@@ -1690,6 +2305,7 @@ static void openSettings() {
               {"Brilho da tela", ACT_BRIGHTNESS},
               {"Controles", ACT_CONTROLLERS},
               {"Status da rede", ACT_NET},
+              {gDiscord.connected ? ("Discord: @" + gDiscord.username) : "Discord (QR / Conectar)", ACT_DISCORD},
               {"Editar Miis", ACT_MII},
               {"Adicionar usuário", ACT_NEWUSER},
               {"Energia", ACT_POWER},
@@ -1704,6 +2320,8 @@ static void openSettings() {
         app.menu.items.insert(app.menu.items.begin() + 3, {n[gColor], ACT_COLOR});
     }
     app.menu.full = true;
+    app.settingsAnim = 0.0f;
+    app.settingsEnter = 0.0f;
 }
 
 static void openOptions() {
@@ -1954,7 +2572,7 @@ static void applyArt() {
 
 // Logos: decodificados em uma thread separada para nao travar a navegacao
 struct Logos {
-    static const size_t MAX = 6;
+    static const size_t MAX = 12;
     struct Entry { SDL_Texture* tex; u32 used; };
     SDL_Thread* thread = nullptr;
     SDL_mutex* mtx = nullptr;
@@ -2172,15 +2790,29 @@ static void runAction(Action a, int arg) {
         case ACT_CONTROLLERS: {
             HidLaControllerSupportArg arg2;
             hidLaCreateControllerSupportArg(&arg2);
-            arg2.hdr.enable_single_mode = 0;  // com 1, o applet pode retornar sem abrir a tela
+            arg2.hdr.player_count_min = 1;
             arg2.hdr.player_count_max = 4;
+            arg2.hdr.enable_take_over_connection = 0;  // forca abrir a tela mesmo com controle ja conectado
+            arg2.hdr.enable_left_justify = 1;
+            arg2.hdr.enable_permit_joy_dual = 1;
+            arg2.hdr.enable_single_mode = 0;
+            HidLaControllerSupportResultInfo info;
+            std::memset(&info, 0, sizeof(info));
             padConfigureInput(4, HidNpadStyleSet_NpadStandard);
-            Result rc = hidLaShowControllerSupport(nullptr, &arg2);
-            padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-            // 0x5D59 tambem ocorre quando a tela e fechada sem confirmar
-            if (R_FAILED(rc) && rc != 0x5D59) app.showToast(format("Controles: erro 0x%X", rc));
+            Result rc = hidLaShowControllerSupport(&info, &arg2);
+            gInput.init();
+            if (R_FAILED(rc)) {
+                if (appletGetAppletType() == AppletType_LibraryApplet)
+                    app.showToast("Abra em Title Override (segure R em um jogo) para usar Controles");
+                else
+                    app.showToast(format("Controles indisponível (0x%X)", rc));
+            }
             break;
         }
+        case ACT_DISCORD:
+            app.discordOpen = true;
+            gDiscord.rebuildQr();
+            break;
         case ACT_MII: miiLaShowMiiEdit(MiiSpecialKeyCode_Normal); break;
         case ACT_NEWUSER:
             addUser();
@@ -2318,6 +2950,7 @@ struct Input {
         }
     }
 };
+static Input gInput;
 
 static void runAction(Action a, int arg);
 
@@ -2338,6 +2971,38 @@ static void handleInput(u64 k) {
 
     if (gJob.busy()) {
         if (b) SDL_AtomicSet(&gJob.cancel, 1);
+        return;
+    }
+    if (app.discordOpen) {
+        if (b || (k & HidNpadButton_ZL)) {
+            app.discordOpen = false;
+            gAudio.play(SFX_BACK);
+        } else if (k & HidNpadButton_Y) {
+            std::string tok = gDiscord.token;
+            if (keyboard("Token do Discord (deixe vazio para cancelar)", tok, 160)) {
+                gDiscord.setToken(tok);
+                gAudio.play(SFX_SELECT);
+            }
+        } else if (k & HidNpadButton_X) {
+            gDiscord.richPresence = !gDiscord.richPresence;
+            gDiscord.saveCfg();
+            gAudio.play(SFX_MOVE);
+            app.showToast(gDiscord.richPresence ? "Discord Rich Presence ligado" : "Discord Rich Presence desligado");
+        } else if (k & HidNpadButton_Minus) {
+            if (!gDiscord.token.empty() || gDiscord.connected) {
+                gDiscord.disconnect();
+                gAudio.play(SFX_BACK);
+                app.showToast("Discord desconectado");
+            }
+        } else if (a) {
+            if (!gDiscord.token.empty() && !gDiscord.verifying) {
+                gDiscord.startVerify();
+                gAudio.play(SFX_SELECT);
+            } else {
+                gDiscord.rebuildQr();
+                gAudio.play(SFX_MOVE);
+            }
+        }
         return;
     }
     if (app.menu.open) {
@@ -2399,6 +3064,12 @@ static void handleInput(u64 k) {
     }
 
     // ---- HOME ----
+    if (k & HidNpadButton_ZL) {
+        app.discordOpen = true;
+        gDiscord.rebuildQr();
+        gAudio.play(SFX_SELECT);
+        return;
+    }
     if (!gTheme && (k & HidNpadButton_L) && app.tab > -1) { setTab(app.tab - 1); gAudio.play(SFX_TAB); return; }
     if (!gTheme && (k & HidNpadButton_R) && app.tab < 2) { setTab(app.tab + 1); gAudio.play(SFX_TAB); return; }
     if (k & HidNpadButton_Y) {
@@ -2510,6 +3181,14 @@ static void update(float dt) {
     app.cardsAnim = approachf(app.cardsAnim, app.focus == FOCUS_CARDS ? 1.0f : 0.0f, 12, dt);
     app.parallax = approachf(app.parallax, 0, 4, dt);
     app.enter = approachf(app.enter, 1, 7, dt);
+    if (app.menu.open && app.menu.full && !gTheme) {
+        const int visible = 6;
+        int first = std::max(0, app.menu.sel - (visible - 2));
+        if (first + visible > (int)app.menu.items.size())
+            first = std::max(0, (int)app.menu.items.size() - visible);
+        app.settingsAnim = approachf(app.settingsAnim, (float)(app.menu.sel - first), 16.0f, dt);
+        app.settingsEnter = approachf(app.settingsEnter, 1.0f, 10.0f, dt);
+    }
     app.hx = approachf(app.hx, (float)(app.game % 18 % 6), 18, dt);
     app.hy = approachf(app.hy, (float)(app.game % 18 / 6), 18, dt);
     int gridPage = app.game / 18;
@@ -2539,6 +3218,7 @@ static void update(float dt) {
     }
 
     pollJob();
+    gDiscord.poll();
     gLogos.poll();
     if (app.screen == SCR_HOME && !gTheme && !app.grid && current()) {
         // carrega o logo atual e depois os vizinhos, um de cada vez
@@ -2558,7 +3238,7 @@ static void update(float dt) {
     if (g) {
         app.selTime += dt;
         // espera a selecao estabilizar antes de buscar
-        if (app.screen == SCR_HOME && !gTheme && app.selTime > 0.25f) gWalls.request(g->id);
+        if (app.screen == SCR_HOME && !gTheme && app.selTime > 0.35f) gWalls.request(g->id);
         want = gWalls.get(g->id);
         // mantem o fundo anterior enquanto o novo carrega (evita o "pisca")
         if (!want) want = (app.bgCur && app.selTime < 0.5f && !gWalls.failedAt.count(g->id)) ? app.bgCur : g->blur;
@@ -2604,7 +3284,7 @@ static void drawHints(const std::vector<std::pair<u16, const char*>>& hints) {
     }
 }
 
-static const u16 GLYPH_A = 0xE0E0, GLYPH_B = 0xE0E1, GLYPH_X = 0xE0E2, GLYPH_Y = 0xE0E3;
+static const u16 GLYPH_A = 0xE0E0, GLYPH_B = 0xE0E1, GLYPH_X = 0xE0E2, GLYPH_Y = 0xE0E3, GLYPH_ZL = 0xE0E6;
 
 // ============================================================================
 //  Renderizacao: perfis
@@ -2728,7 +3408,8 @@ static void renderTopBar() {
 // quadrado de um item (capa, ou desenho para itens sem imagem)
 static void drawCard(const Item& g, SDL_FRect r, float rad, float alpha) {
     if (g.icon) {
-        fillRounded(r, rad, rgba(255, 255, 255, (int)(255 * alpha)), g.icon, coverUV(g.icon, 1, 1));
+        SDL_FRect uv = (g.iconW > 0 && g.iconH > 0) ? coverUVDims(g.iconW, g.iconH, 1, 1) : coverUV(g.icon, 1, 1);
+        fillRounded(r, rad, rgba(255, 255, 255, (int)(255 * alpha)), g.icon, uv);
         return;
     }
     fillRounded(r, rad, rgba(50, 58, 90, (int)(255 * alpha)));
@@ -2843,7 +3524,10 @@ static void renderDetails() {
     SDL_FRect box = {64, 330 + shift, 420, 150};
     if (logo) drawFit(logo, box, 255);
     else if (!known) drawText(ellipsize(g.name, 40, true, 620), box.x, box.y + 90, 40, WHITE, 0, true);
-    else if (g.icon) fillRounded({box.x, box.y + 14, 136, 136}, 18, rgba(255, 255, 255, (int)(255 * in)), g.icon, coverUV(g.icon, 136, 136));
+    else if (g.icon) {
+        SDL_FRect uv = (g.iconW > 0 && g.iconH > 0) ? coverUVDims(g.iconW, g.iconH, 136, 136) : coverUV(g.icon, 136, 136);
+        fillRounded({box.x, box.y + 14, 136, 136}, 18, rgba(255, 255, 255, (int)(255 * in)), g.icon, uv);
+    }
 
     bool fp = app.focus == FOCUS_BUTTONS && app.buttonSel == 0;
     bool fm = app.focus == FOCUS_BUTTONS && app.buttonSel == 1;
@@ -2877,12 +3561,17 @@ static void renderDetails() {
 static void shade(int a);
 
 static void renderGrid() {
-    shade(gTheme ? 60 : 200);
+    if (!gTheme) {
+        gradientQuad(0, 0, SCREEN_W, SCREEN_H, rgba(12, 14, 24, 255), rgba(8, 10, 18, 255), rgba(4, 5, 11, 255), rgba(8, 9, 16, 255));
+    } else {
+        shade(60);
+    }
     drawText(app.tab == 1 ? "Mídia" : app.tab == 2 ? "Homebrews" : "Biblioteca de Jogos", 140, 30, 30, WHITE);
     drawText(format("Todos: %d", (int)gView.size()), 1140, 40, 19, rgba(200, 204, 220, 255), 2);
     int n = (int)gView.size(), first = app.game / 18 * 18;
     float x0 = 140, y0 = 92 + 40 * (1 - app.enter), step = 170;
     for (int i = first; i < n && i < first + 18; i++) {
+        if (i == app.game) continue;
         SDL_FRect r = {x0 + (i - first) % 6 * step, y0 + (i - first) / 6 * step, 150, 150};
         drawCard(gItems[gView[i]], r, gTheme ? 4 : 18, app.enter);
     }
@@ -2890,7 +3579,7 @@ static void renderGrid() {
     glowBorder(h, gTheme ? 6 : 22, 1.0f);
     drawCard(*current(), h, gTheme ? 6 : 22, 1.0f);
     drawText(ellipsize(current()->name, 26, true, 900), SCREEN_W / 2, 620, 26, WHITE, 1, true);
-    drawHints({{GLYPH_A, "Abrir"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Voltar"}});
+    drawHints({{GLYPH_A, "Abrir"}, {GLYPH_X, "Opções"}, {GLYPH_ZL, "Discord"}, {GLYPH_Y, "Voltar"}});
 }
 
 static void renderTopPS4() {
@@ -2958,12 +3647,14 @@ static void renderClassic() {
         std::string pt = playTime(g);
         if (!pt.empty()) drawText(pt, tx, py + 138, 19, withAlpha(WHITE, in * 0.85f));
     }
-    drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Grade"}});
+    drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_ZL, "Discord"}, {GLYPH_Y, "Grade"}});
 }
 
 static void renderHome() {
-    renderBackground();
-    drawParticles(0.25f);
+    if (!app.grid || gTheme) {
+        renderBackground();
+        drawParticles(0.25f);
+    }
     if (!app.grid) {
         if (gTheme) renderTopPS4();
         else renderTopBar();
@@ -2978,7 +3669,7 @@ static void renderHome() {
     } else {
         renderCarousel();
         renderDetails();
-        drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Grade"}});
+        drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_ZL, "Discord"}, {GLYPH_Y, "Grade"}});
     }
 }
 
@@ -3050,21 +3741,93 @@ static void renderOverlays() {
         }
         drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_B, "Voltar"}});
     } else if (app.menu.open && app.menu.full) {
-        shade(248);
-        const Menu& m = app.menu;
-        drawText(m.title, 96, 48, 40, WHITE);
-        line(96, 118, SCREEN_W - 96, 118, 1.2f, rgba(255, 255, 255, 60));
-        int first = std::max(0, m.sel - 6);
-        for (int i = first; i < (int)m.items.size() && i < first + 7; i++) {
-            SDL_FRect r = {200, 142.0f + (i - first) * 72, 880, 62};
-            if (i == m.sel) {
-                fillRounded(r, 8, rgba(255, 255, 255, 30));
-                glowBorder(r, 8, 0.7f);
-            }
-            drawText(m.items[i].label, r.x + 28, r.y + 17, 23, WHITE);
-            line(r.x, r.y + 67, r.x + r.w, r.y + 67, 1.0f, rgba(255, 255, 255, 30));
+        // Tema PS5 — fiel ao layout, cores, feixe champagne e foco deslizante
+        gradientQuad(0, 0, SCREEN_W, SCREEN_H,
+                     rgba(16, 17, 29, 255), rgba(10, 12, 24, 255),
+                     rgba(6, 7, 15, 255), rgba(12, 11, 18, 255));
+        float breathe = 0.90f + 0.10f * std::sin(gTime * 0.65f);
+        // Feixe de luz champagne descendo do topo centro-esquerdo
+        for (int i = 0; i < 3; i++) {
+            float spread = 95.0f + i * 75.0f;
+            SDL_Color c0 = rgba(232, 198, 170, (int)((34 - i * 8) * breathe));
+            SDL_Color c1 = rgba(210, 176, 150, 0);
+            SDL_Vertex v[3] = {
+                {{345.0f, -35.0f}, c0, {0, 0}},
+                {{720.0f + spread, 500.0f - spread * 0.3f}, c1, {0, 0}},
+                {{190.0f - spread * 0.5f, 540.0f + spread * 0.3f}, c1, {0, 0}}
+            };
+            SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_ADD);
+            SDL_RenderGeometry(gRen, nullptr, v, 3, nullptr, 0);
         }
-        drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_B, "Voltar"}});
+        SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_BLEND);
+        glow(370, 10, 560, 290, rgba(226, 190, 162, (int)(72 * breathe)));
+        glow(130, 710, 620, 320, rgba(168, 146, 134, (int)(44 * breathe)));
+
+        const Menu& m = app.menu;
+        float e = clampf(app.settingsEnter, 0.0f, 1.0f);
+        float slideY = 18.0f * (1.0f - e);
+
+        drawText(m.title, 104, 48 + slideY * 0.5f, 34, withAlpha(WHITE, e), 0, false, false);
+
+        const int visible = 6;
+        int total = (int)m.items.size();
+        int first = std::max(0, m.sel - (visible - 2));
+        if (first + visible > total) first = std::max(0, total - visible);
+        int count = std::min(visible, total - first);
+
+        const float listX = 232.0f, listW = 816.0f, listY = 148.0f + slideY, rowH = 68.0f;
+        // Moldura de foco retangular deslizante
+        float fy = listY + app.settingsAnim * rowH;
+        SDL_FRect focusRect = {listX, fy, listW, rowH};
+        fillRounded(focusRect, 3.0f, rgba(255, 255, 255, (int)(11 * e)));
+        // Brilho quente suave na borda inferior do item selecionado
+        gradientQuad(listX + 24, fy + rowH - 22, listW - 48, 22,
+                     rgba(225, 194, 168, 0), rgba(225, 194, 168, 0),
+                     rgba(225, 194, 168, (int)(26 * e)), rgba(225, 194, 168, (int)(26 * e)));
+        strokeRounded(focusRect, 3.0f, 1.5f, rgba(235, 238, 248, (int)(215 * e)));
+
+        auto drawSettingIcon = [&](Action act, float ix, float iy, SDL_Color c) {
+            switch (act) {
+                case ACT_SFX: iconSpeaker(ix, iy, c, !gAudio.sfxOn); break;
+                case ACT_MUSIC: iconMusicNote(ix, iy, c); break;
+                case ACT_THEME:
+                case ACT_COLOR: iconCube(ix, iy, c); break;
+                case ACT_BRIGHTNESS: iconSun(ix, iy, c); break;
+                case ACT_CONTROLLERS: iconSmallPad(ix, iy, c); break;
+                case ACT_NET: iconWifi(ix, iy, c); break;
+                case ACT_DISCORD: iconDiscord(ix, iy, c); break;
+                case ACT_MII:
+                case ACT_NEWUSER:
+                case ACT_PROFILES: iconUserBadge(ix, iy, c); break;
+                case ACT_POWER:
+                case ACT_EXIT: iconPower(ix, iy, c); break;
+                case ACT_KEY: iconKey(ix, iy, c); break;
+                case ACT_CLEAR_CACHE:
+                case ACT_UNHIDE_ALL: iconStorage(ix, iy, c); break;
+                case ACT_CLOSE: iconBook(ix, iy, c); break;
+                default: iconGear(ix, iy, c); break;
+            }
+        };
+
+        for (int idx = 0; idx < count; idx++) {
+            int i = first + idx;
+            bool sel = (i == m.sel);
+            float ry = listY + idx * rowH;
+            SDL_Color ic = rgba(255, 255, 255, (int)((sel ? 255 : 225) * e));
+            drawSettingIcon(m.items[i].action, listX + 30.0f, ry + rowH * 0.5f, ic);
+            drawText(m.items[i].label, listX + 64.0f, ry + 20.0f, 21,
+                     rgba(255, 255, 255, (int)((sel ? 255 : 230) * e)), 0, false, false);
+            if (!sel && idx < count - 1) {
+                line(listX + 64.0f, ry + rowH, listX + listW, ry + rowH, 1.0f,
+                     rgba(255, 255, 255, (int)(36 * e)));
+            }
+        }
+        // Botao capsula "Voltar" no canto inferior direito
+        SDL_FRect backCap = {SCREEN_W - 196.0f, 620.0f, 156.0f, 58.0f};
+        fillRounded(backCap, 29.0f, rgba(36, 38, 48, (int)(220 * e)));
+        strokeRounded(backCap, 29.0f, 1.2f, rgba(255, 255, 255, (int)(32 * e)));
+        drawGlyph(GLYPH_B, backCap.x + 28.0f, backCap.y + 18.0f);
+        drawText("Voltar", backCap.x + 62.0f, backCap.y + 16.0f, 21, withAlpha(WHITE, e), 0, false, false);
     } else if (app.menu.open) {
         shade(170);
         const Menu& m = app.menu;
@@ -3089,6 +3852,45 @@ static void renderOverlays() {
             drawText(m.items[i].label, SCREEN_W / 2, r.y + 10, 21, sel ? DARK : WHITE, 1, false, !sel);
             y += 56;
         }
+    }
+    if (app.discordOpen) {
+        shade(205);
+        SDL_FRect card = {190, 96, 900, 520};
+        fillRounded(card, 22, rgba(20, 22, 34, 250));
+        strokeRounded(card, 22, 1.5f, rgba(114, 137, 218, 130));
+        iconDiscord(card.x + 56, card.y + 52, rgba(114, 137, 218, 255));
+        drawText("Discord", card.x + 86, card.y + 34, 30, WHITE, 0, true, false);
+        drawText("Escaneie o QR Code ou conecte com seu token", card.x + 86, card.y + 72, 17, rgba(190, 198, 222, 220), 0, false, false);
+
+        // QR Code a esquerda
+        drawQr(gDiscord.qr, card.x + 48, card.y + 126, 280);
+        drawText(gDiscord.hasCustomBridge ? "Bridge Remote Auth configurada" : "discord.com/login (padrão)",
+                 card.x + 188, card.y + 422, 15, rgba(175, 184, 210, 210), 1, false, false);
+
+        // Painel de status e opcoes a direita
+        float rx = card.x + 368, rw = 484;
+        fillRounded({rx, card.y + 126, rw, 108}, 14, rgba(255, 255, 255, 12));
+        strokeRounded({rx, card.y + 126, rw, 108}, 14, 1.0f, rgba(255, 255, 255, 28));
+        SDL_Color dotCol = gDiscord.connected ? rgba(67, 181, 129, 255)
+                         : gDiscord.verifying ? rgba(250, 168, 26, 255)
+                                              : rgba(160, 168, 190, 200);
+        fillCircle(rx + 28, card.y + 160, 7, dotCol);
+        drawText(gDiscord.connected ? "Conta conectada" : gDiscord.verifying ? "Conectando..." : "Aguardando conexão",
+                 rx + 46, card.y + 148, 20, WHITE, 0, true, false);
+        drawText(ellipsize(gDiscord.status, 17, false, (int)rw - 44), rx + 24, card.y + 184, 17, rgba(205, 212, 232, 230), 0, false, false);
+
+        fillRounded({rx, card.y + 252, rw, 56}, 12, rgba(255, 255, 255, 10));
+        drawText("Rich Presence (status de jogo)", rx + 20, card.y + 267, 18, WHITE, 0, false, false);
+        drawText(gDiscord.richPresence ? "Ligado" : "Desligado", rx + rw - 20, card.y + 267, 18,
+                 gDiscord.richPresence ? rgba(87, 242, 135, 255) : rgba(180, 186, 205, 210), 2, true, false);
+
+        drawText("Para QR com login automático sem token, grave a URL", rx, card.y + 332, 15, rgba(168, 176, 200, 210), 0, false, false);
+        drawText("da sua bridge em sdmc:/switch/ps5-launcher/discord_bridge.txt", rx, card.y + 354, 15, rgba(168, 176, 200, 210), 0, false, false);
+        drawText("ou pressione Y para colar seu token diretamente.", rx, card.y + 376, 15, rgba(168, 176, 200, 210), 0, false, false);
+
+        drawText("[A] Validar  •  [Y] Token  •  [X] Rich Presence  •  [-] Sair",
+                 rx, card.y + 422, 15, rgba(220, 226, 242, 235), 0, false, false);
+        drawHints({{GLYPH_A, "Validar"}, {GLYPH_Y, "Inserir token"}, {GLYPH_X, "Rich Presence"}, {GLYPH_B, "Fechar"}});
     }
     if (app.toastTime > 0) {
         float a = clampf(app.toastTime * 2, 0, 1);
@@ -3214,9 +4016,9 @@ int main(int argc, char** argv) {
         static AppletHookCookie cookie;
         appletHook(&cookie, onApplet, nullptr);
         gWalls.init(curlOk);
+        gDiscord.init(curlOk);
 
-        Input input;
-        input.init();
+        gInput.init();
         Uint64 last = SDL_GetPerformanceCounter();
         const double freq = (double)SDL_GetPerformanceFrequency();
 
@@ -3230,8 +4032,8 @@ int main(int argc, char** argv) {
             while (SDL_PollEvent(&e))
                 if (e.type == SDL_QUIT) app.running = false;
 
-            input.update(dt);
-            handleInput(input.down);
+            gInput.update(dt);
+            handleInput(gInput.down);
             update(dt);
 
             SDL_SetRenderDrawColor(gRen, 0, 0, 0, 255);
@@ -3258,6 +4060,7 @@ int main(int argc, char** argv) {
     showAlbum(-1);
     gLogos.shutdown();
     gWalls.shutdown();
+    gDiscord.shutdown();
     gAudio.shutdown();
     for (auto& g : gItems) {
         if (g.icon) SDL_DestroyTexture(g.icon);
