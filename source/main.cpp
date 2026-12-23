@@ -248,9 +248,15 @@ static const TextTex* textTexture(const std::string& s, int size, bool bold) {
 }
 
 static int textWidth(const std::string& s, int size, bool bold = false) {
+    static std::map<std::string, int> cache;
+    std::string k = format("%d%c|", size, bold ? 'b' : 'n') + s;
+    auto it = cache.find(k);
+    if (it != cache.end()) return it->second;
     int w = 0, h = 0;
     TTF_Font* f = font(size, bold);
     if (f) TTF_SizeUTF8(f, s.c_str(), &w, &h);
+    if (cache.size() > 2000) cache.clear();
+    cache[k] = w;
     return w;
 }
 
@@ -384,7 +390,7 @@ struct Audio {
             synthAmbient();
             ambient = Mix_QuickLoad_RAW((Uint8*)ambientPcm.data(), (Uint32)(ambientPcm.size() * sizeof(Sint16)));
         }
-        setMusic(true);
+        setMusic(musicOn);
     }
 
     void setMusic(bool on) {
@@ -702,15 +708,60 @@ static void loadLayout() {
 }
 
 static void saveLayout() {
-    FILE* f = fopen(BASE_DIR "/layout.txt", "w");
+    FILE* f = fopen(BASE_DIR "/layout.tmp", "w");
     if (!f) return;
     for (const Item& it : gItems)
         fprintf(f, "%s\t%d\t%d\t%d\t%s\n", it.key.c_str(), it.tab, it.hidden ? 1 : 0, it.order, it.name == it.original ? "" : it.name.c_str());
+    if (fclose(f) != 0) return;
+    remove(BASE_DIR "/layout.txt");
+    rename(BASE_DIR "/layout.tmp", BASE_DIR "/layout.txt");
+}
+
+static std::vector<std::string> gRecent;  // Title IDs, o mais recente primeiro
+static void saveRecent() {
+    FILE* f = fopen(BASE_DIR "/recent.txt", "w");
+    if (!f) return;
+    for (auto& k : gRecent) fprintf(f, "%s\n", k.c_str());
+    fclose(f);
+}
+static void loadRecent() {
+    FILE* f = fopen(BASE_DIR "/recent.txt", "r");
+    if (!f) return;
+    char b[64];
+    while (fgets(b, sizeof(b), f)) {
+        b[strcspn(b, "\r\n")] = 0;
+        if (b[0]) gRecent.push_back(b);
+    }
+    fclose(f);
+}
+static void addRecent(const std::string& key) {
+    gRecent.erase(std::remove(gRecent.begin(), gRecent.end(), key), gRecent.end());
+    gRecent.insert(gRecent.begin(), key);
+    if (gRecent.size() > 12) gRecent.resize(12);
+    saveRecent();
+}
+static void saveConfig() {
+    FILE* f = fopen(BASE_DIR "/config.txt", "w");
+    if (!f) return;
+    fprintf(f, "%d %d\n", gAudio.sfxOn ? 1 : 0, gAudio.musicOn ? 1 : 0);
+    fclose(f);
+}
+static void loadConfig() {
+    FILE* f = fopen(BASE_DIR "/config.txt", "r");
+    if (!f) return;
+    int a = 1, b = 1;
+    if (fscanf(f, "%d %d", &a, &b) == 2) { gAudio.sfxOn = a; gAudio.musicOn = b; }
     fclose(f);
 }
 
 static void buildView(int tab) {
     gView.clear();
+    if (tab < 0) {
+        for (auto& k : gRecent)
+            for (size_t i = 0; i < gItems.size(); i++)
+                if (gItems[i].key == k && gItems[i].kind == K_GAME && !gItems[i].hidden) gView.push_back((int)i);
+        return;
+    }
     for (size_t i = 0; i < gItems.size(); i++)
         if (gItems[i].tab == tab && !gItems[i].hidden) gView.push_back((int)i);
     std::stable_sort(gView.begin(), gView.end(), [](int a, int b) { return gItems[a].order < gItems[b].order; });
@@ -1327,12 +1378,13 @@ enum Focus { FOCUS_TOP, FOCUS_GAMES, FOCUS_BUTTONS, FOCUS_CARDS };
 enum Action {
     ACT_NONE, ACT_CLOSE, ACT_PLAY, ACT_SFX, ACT_MUSIC, ACT_CLEAR_CACHE, ACT_PROFILES, ACT_EXIT, ACT_SLEEP, ACT_SHUTDOWN,
     ACT_COVER, ACT_BACKGROUND, ACT_SRC_SGDB, ACT_SRC_LOCAL, ACT_RESTORE_ART, ACT_MOVE_TAB, ACT_MOVE_FIRST, ACT_RENAME,
-    ACT_HIDE, ACT_UNHIDE_ALL, ACT_KEY, ACT_BRIGHTNESS
+    ACT_HIDE, ACT_UNHIDE_ALL, ACT_KEY, ACT_BRIGHTNESS, ACT_CONTROLLERS, ACT_NET, ACT_MII, ACT_NEWUSER, ACT_POWER
 };
 
 struct MenuItem { std::string label; Action action; int arg = 0; };
 struct Menu {
     bool open = false;
+    bool full = false;
     std::string title;
     std::vector<std::string> info;
     std::vector<MenuItem> items;
@@ -1341,6 +1393,7 @@ struct Menu {
 
 struct App {
     bool running = true;
+    bool locked = true;
     Screen screen = SCR_PROFILES;
     Focus focus = FOCUS_GAMES;
     int profileSel = 1;  // 0 = botao adicionar
@@ -1379,7 +1432,7 @@ struct App {
 };
 static App app;
 
-static const char* TAB_NAMES[3] = {"Jogos", "Mídia", "Homebrews"};
+static const char* TAB_NAMES[4] = {"Recentes", "Jogos", "Mídia", "Homebrews"};
 
 static Item* current() {
     if (app.game < 0 || app.game >= (int)gView.size()) return nullptr;
@@ -1406,6 +1459,7 @@ static void refreshView() {
 
 static void openMenu(const std::string& title, const std::vector<std::string>& info, const std::vector<MenuItem>& items) {
     app.menu.open = true;
+    app.menu.full = false;
     app.menu.title = title;
     app.menu.info = info;
     app.menu.items = items;
@@ -1421,12 +1475,18 @@ static void openSettings() {
              {{gAudio.sfxOn ? "Efeitos sonoros: Ligados" : "Efeitos sonoros: Desligados", ACT_SFX},
               {gAudio.musicOn ? "Música ambiente: Ligada" : "Música ambiente: Desligada", ACT_MUSIC},
               {"Brilho da tela", ACT_BRIGHTNESS},
+              {"Controles", ACT_CONTROLLERS},
+              {"Status da rede", ACT_NET},
+              {"Editar Miis", ACT_MII},
+              {"Adicionar usuário", ACT_NEWUSER},
+              {"Energia", ACT_POWER},
               {sgdbKey().empty() ? "Chave do SteamGridDB: não definida" : "Chave do SteamGridDB: definida", ACT_KEY},
               {"Mostrar itens ocultos", ACT_UNHIDE_ALL},
               {"Limpar cache de wallpapers", ACT_CLEAR_CACHE},
               {"Trocar de usuário", ACT_PROFILES},
               {"Fechar o launcher", ACT_EXIT},
               {"Voltar", ACT_CLOSE}});
+    app.menu.full = true;
 }
 
 static void openOptions() {
@@ -1437,7 +1497,7 @@ static void openOptions() {
                                {"Trocar fundo", ACT_BACKGROUND},
                                {"Restaurar imagens originais", ACT_RESTORE_ART}};
     for (int t = 0; t < 3; t++)
-        if (t != g->tab) m.push_back({std::string("Mover para ") + TAB_NAMES[t], ACT_MOVE_TAB, t});
+        if (t != g->tab) m.push_back({std::string("Mover para ") + TAB_NAMES[t + 1], ACT_MOVE_TAB, t});
     m.push_back({"Mover para o início", ACT_MOVE_FIRST});
     m.push_back({"Renomear", ACT_RENAME});
     m.push_back({"Ocultar", ACT_HIDE});
@@ -1510,7 +1570,7 @@ static void launchGame() {
         else app.showToast("Este modo não permite abrir homebrews");
     } else {
         Result rc = appletRequestLaunchApplication(g->id, nullptr);
-        if (R_SUCCEEDED(rc)) app.launchTime = 0.001f;
+        if (R_SUCCEEDED(rc)) { addRecent(g->key); app.launchTime = 0.001f; }
         else app.showToast(format("Não foi possível iniciar o jogo (0x%X)", rc));
     }
 }
@@ -1674,8 +1734,8 @@ static void runAction(Action a, int arg) {
     app.menu.open = false;
     switch (a) {
         case ACT_PLAY: launchGame(); break;
-        case ACT_SFX: gAudio.sfxOn = !gAudio.sfxOn; openSettings(); app.menu.sel = sel; break;
-        case ACT_MUSIC: gAudio.setMusic(!gAudio.musicOn); openSettings(); app.menu.sel = sel; break;
+        case ACT_SFX: gAudio.sfxOn = !gAudio.sfxOn; saveConfig(); openSettings(); app.menu.sel = sel; break;
+        case ACT_MUSIC: gAudio.setMusic(!gAudio.musicOn); saveConfig(); openSettings(); app.menu.sel = sel; break;
         case ACT_BRIGHTNESS:
             if (R_SUCCEEDED(lblInitialize())) {
                 float b = 0.5f;
@@ -1708,6 +1768,27 @@ static void runAction(Action a, int arg) {
         case ACT_CLEAR_CACHE: clearCache(); app.showToast("Cache limpo"); break;
         case ACT_PROFILES: goProfiles(); break;
         case ACT_EXIT: app.running = false; break;
+        case ACT_CONTROLLERS: {
+            HidLaControllerSupportArg arg2;
+            hidLaCreateControllerSupportArg(&arg2);
+            hidLaShowControllerSupport(nullptr, &arg2);
+            break;
+        }
+        case ACT_MII: miiLaShowMiiEdit(MiiSpecialKeyCode_Normal); break;
+        case ACT_NEWUSER:
+            if (R_SUCCEEDED(pselShowUserCreator())) { loadProfiles(); app.activeProfile = 0; }
+            break;
+        case ACT_POWER: openPowerMenu(); break;
+        case ACT_NET: {
+            NifmInternetConnectionType type;
+            NifmInternetConnectionStatus st;
+            u32 bars = 0;
+            std::string info = "Sem conexão";
+            if (R_SUCCEEDED(nifmGetInternetConnectionStatus(&type, &bars, &st)) && st == NifmInternetConnectionStatus_Connected)
+                info = type == NifmInternetConnectionType_WiFi ? format("Wi-Fi conectado, sinal %u de 3", bars) : "Conectado por cabo";
+            openMenu("Rede", {info}, {{"Fechar", ACT_CLOSE}});
+            break;
+        }
         case ACT_SLEEP: appletStartSleepSequence(true); break;
         case ACT_SHUTDOWN:
             if (R_SUCCEEDED(spsmInitialize())) {
@@ -1742,7 +1823,7 @@ static void runAction(Action a, int arg) {
             if (g) {
                 g->tab = arg;
                 saveLayout();
-                app.showToast(std::string("Movido para ") + TAB_NAMES[arg]);
+                app.showToast(std::string("Movido para ") + TAB_NAMES[arg + 1]);
                 refreshView();
             }
             break;
@@ -1814,6 +1895,10 @@ static void handleInput(u64 k) {
     bool up = k & HidNpadButton_AnyUp, dn = k & HidNpadButton_AnyDown;
     bool a = k & HidNpadButton_A, b = k & HidNpadButton_B;
 
+    if (app.locked) {
+        if (k) { app.locked = false; app.fade = 1.0f; gAudio.play(SFX_SELECT); }
+        return;
+    }
     if (k & HidNpadButton_Plus) {
         app.running = false;
         return;
@@ -1884,14 +1969,14 @@ static void handleInput(u64 k) {
                 app.activeProfile = app.profileSel - 1;
                 app.screen = SCR_HOME;
                 app.fade = 1.0f;
-                setTab(0);
+                setTab(gRecent.empty() ? 0 : -1);
             }
         }
         return;
     }
 
     // ---- HOME ----
-    if ((k & HidNpadButton_L) && app.tab > 0) { setTab(app.tab - 1); gAudio.play(SFX_TAB); return; }
+    if ((k & HidNpadButton_L) && app.tab > -1) { setTab(app.tab - 1); gAudio.play(SFX_TAB); return; }
     if ((k & HidNpadButton_R) && app.tab < 2) { setTab(app.tab + 1); gAudio.play(SFX_TAB); return; }
     if (b) {
         gAudio.play(SFX_BACK);
@@ -2102,7 +2187,7 @@ static void drawBgLayer(SDL_Texture* t, float alpha, float offset) {
 }
 
 static void renderBackground() {
-    drawAtmosphere();
+    if (!app.bgCur || app.bgT < 1) drawAtmosphere();  // o wallpaper cobre a tela toda
     drawBgLayer(app.bgPrev, app.bgT < 1 ? 1.0f : 0.0f, app.parallax * 0.3f);
     drawBgLayer(app.bgCur, app.bgT, app.parallax);
     // degrades para contraste dos textos
@@ -2113,10 +2198,10 @@ static void renderBackground() {
 
 static void renderTopBar() {
     float x = 64;
-    for (int i = 0; i < 3; i++) {
+    for (int i = -1; i < 3; i++) {
         bool on = app.tab == i;
-        drawText(TAB_NAMES[i], x, 24, 27, on ? WHITE : rgba(200, 204, 218, 150), 0, on);
-        x += textWidth(TAB_NAMES[i], 27, on) + 40;
+        drawText(TAB_NAMES[i + 1], x, 24, 27, on ? WHITE : rgba(200, 204, 218, 150), 0, on);
+        x += textWidth(TAB_NAMES[i + 1], 27, on) + 40;
     }
 
     const float ix[3] = {1000, 1062, 1126};
@@ -2137,6 +2222,12 @@ static void renderTopBar() {
         }
     }
     drawText(clockText(), SCREEN_W - 48, 27, 24, WHITE, 2);
+    static u32 battery = 0, next = 0;
+    if (SDL_GetTicks() >= next) {
+        psmGetBatteryChargePercentage(&battery);
+        next = SDL_GetTicks() + 5000;
+    }
+    drawText(format("%u%%", battery), 950, 30, 20, WHITE, 2);
 }
 
 // quadrado de um item (capa, ou desenho para itens sem imagem)
@@ -2271,7 +2362,7 @@ static void renderHome() {
     drawParticles(0.25f);
     renderTopBar();
     if (!current()) {
-        drawText(std::string("Nada na aba ") + TAB_NAMES[app.tab], SCREEN_W / 2, 320, 30, WHITE, 1);
+        drawText(std::string("Nada na aba ") + TAB_NAMES[app.tab + 1], SCREEN_W / 2, 320, 30, WHITE, 1);
         drawText("Use as opções de um item para movê-lo para cá", SCREEN_W / 2, 370, 20, rgba(200, 206, 226, 230), 1);
     } else {
         renderCarousel();
@@ -2327,7 +2418,22 @@ static void renderOverlays() {
         drawText(gJob.apply ? "Salvando imagem..." : "Buscando no SteamGridDB...", SCREEN_W / 2, 400, 22, WHITE, 1);
         drawHints({{GLYPH_B, "Cancelar"}});
     }
-    if (app.menu.open) {
+    if (app.menu.open && app.menu.full) {
+        shade(248);
+        const Menu& m = app.menu;
+        drawText(m.title, 96, 48, 40, WHITE);
+        line(96, 118, SCREEN_W - 96, 118, 1.2f, rgba(255, 255, 255, 60));
+        int first = std::max(0, m.sel - 6);
+        for (int i = first; i < (int)m.items.size() && i < first + 7; i++) {
+            SDL_FRect r = {200, 142.0f + (i - first) * 72, 880, 62};
+            if (i == m.sel) {
+                fillRounded(r, 8, rgba(255, 255, 255, 30));
+                glowBorder(r, 8, 0.7f);
+            }
+            drawText(m.items[i].label, r.x + 28, r.y + 17, 23, WHITE);
+            line(r.x, r.y + 67, r.x + r.w, r.y + 67, 1.0f, rgba(255, 255, 255, 30));
+        }
+    } else if (app.menu.open) {
         shade(170);
         const Menu& m = app.menu;
         const int visible = 8;
@@ -2367,6 +2473,23 @@ static void renderOverlays() {
     if (app.fade > 0) shade((int)(app.fade * app.fade * 255));
 }
 
+static void renderLock() {
+    drawAtmosphere();
+    drawParticles(1.0f);
+    drawText(clockText(), SCREEN_W - 48, 34, 26, WHITE, 2);
+    drawText("Pressione qualquer botão no seu controle.", SCREEN_W / 2, 150, 24, WHITE, 1);
+    float pulse = 0.5f + 0.5f * std::sin(gTime * 2.2f);
+    glow(SCREEN_W / 2, 396, 260, 260, rgba(200, 215, 255, (int)(50 + 50 * pulse)));
+    strokeCircle(SCREEN_W / 2, 396, 68 + 3 * pulse, 2.5f, rgba(255, 255, 255, 220));
+    fillCircle(SCREEN_W / 2, 396, 42, WHITE);
+    iconPad(SCREEN_W / 2, 396, DARK);
+    if (app.fade > 0) shade((int)(app.fade * app.fade * 255));
+}
+
+static void onApplet(AppletHookType hook, void*) {
+    if (hook == AppletHookType_OnResume) app.locked = true;
+}
+
 static void loadingScreen(int count) {
     if (count % 4 != 0) return;
     gFrame++;
@@ -2384,6 +2507,8 @@ int main(int argc, char** argv) {
     romfsInit();
     plInitialize(PlServiceType_User);
     nsInitialize();
+    nifmInitialize(NifmServiceType_User);
+    psmInitialize();
     accountInitialize(AccountServiceType_System);
     bool pdm = R_SUCCEEDED(pdmqryInitialize());
     bool sockets = R_SUCCEEDED(socketInitializeDefault());
@@ -2413,84 +2538,3 @@ int main(int argc, char** argv) {
         PlFontData ext;
         if (R_SUCCEEDED(plGetSharedFontByType(&ext, PlSharedFontType_NintendoExt)))
             gExtFont = TTF_OpenFontRW(SDL_RWFromConstMem(ext.address, (int)ext.size), 1, 22);
-        createGlow();
-        initParticles();
-        loadingScreen(0);
-        loadProfiles();
-        loadGames(loadingScreen);
-        loadHomebrews(argc > 0 ? argv[0] : "", loadingScreen);
-        addSystem(K_ALBUM, "sys:album", "Álbum", 0xFF00000000000001ULL);
-        addSystem(K_MUSIC, "sys:music", "Música", 0xFF00000000000002ULL);
-        loadLayout();
-        buildView(0);
-        gAudio.init();
-        gWalls.init(curlOk);
-
-        Input input;
-        input.init();
-        Uint64 last = SDL_GetPerformanceCounter();
-        const double freq = (double)SDL_GetPerformanceFrequency();
-
-        while (app.running && appletMainLoop()) {
-            Uint64 now = SDL_GetPerformanceCounter();
-            float dt = clampf((float)((now - last) / freq), 0.0f, 0.05f);
-            last = now;
-            gFrame++;
-
-            SDL_Event e;
-            while (SDL_PollEvent(&e))
-                if (e.type == SDL_QUIT) app.running = false;
-
-            input.update(dt);
-            handleInput(input.down);
-            update(dt);
-
-            SDL_SetRenderDrawColor(gRen, 0, 0, 0, 255);
-            SDL_RenderClear(gRen);
-            if (app.screen == SCR_PROFILES) renderProfiles();
-            else renderHome();
-            renderOverlays();
-            SDL_RenderPresent(gRen);
-        }
-    }
-
-    // ---- limpeza ----
-    if (gJob.busy()) {
-        SDL_AtomicSet(&gJob.cancel, 1);
-        SDL_WaitThread(gJob.thread, nullptr);
-    }
-    for (auto& r : gJob.results)
-        if (r.surf) SDL_FreeSurface(r.surf);
-    freeArt();
-    showAlbum(-1);
-    gWalls.shutdown();
-    gAudio.shutdown();
-    for (auto& g : gItems) {
-        if (g.icon) SDL_DestroyTexture(g.icon);
-        if (g.blur) SDL_DestroyTexture(g.blur);
-    }
-    for (auto& p : gProfiles)
-        if (p.avatar) SDL_DestroyTexture(p.avatar);
-    for (auto& t : gTextCache) SDL_DestroyTexture(t.second.tex);
-    for (auto& t : gGlyphs)
-        if (t.second) SDL_DestroyTexture(t.second);
-    for (auto& f : gFonts)
-        if (f.second) TTF_CloseFont(f.second);
-    if (gExtFont) TTF_CloseFont(gExtFont);
-    if (gGlow) SDL_DestroyTexture(gGlow);
-    if (gRen) SDL_DestroyRenderer(gRen);
-    if (gWindow) SDL_DestroyWindow(gWindow);
-    Mix_Quit();
-    TTF_Quit();
-    IMG_Quit();
-    SDL_Quit();
-
-    if (curlOk) curl_global_cleanup();
-    if (sockets) socketExit();
-    if (pdm) pdmqryExit();
-    accountExit();
-    nsExit();
-    plExit();
-    romfsExit();
-    return 0;
-}
