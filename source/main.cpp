@@ -3243,14 +3243,14 @@ struct Discord {
                 err = format("Erro de conexão (HTTP %ld)", c1);
             }
             if (authOk) {
-                outG.push_back({"@me", "Mensagens Diretas", "DMs", true});
+                outG.push_back({"@me", "Mensagens Diretas", "DMs", "", true});
                 if (discordHttp("GET", "https://discord.com/api/v9/users/@me/guilds", tok, "", body, &d->apiCancel) == 200) {
                     const char* p = body.c_str();
                     JVal list = jsonParse(p);
                     for (const JVal& g : list.arr) {
                         const JVal* id = g.get("id");
                         const JVal* nm = g.get("name");
-                        if (id && nm) outG.push_back({id->str, nm->str, "Servidor", false});
+                        if (id && nm) outG.push_back({id->str, nm->str, "Servidor", "", false});
                     }
                 }
                 if (discordHttp("GET", "https://discord.com/api/v9/users/@me/channels", tok, "", body, &d->apiCancel) == 200) {
@@ -3332,7 +3332,7 @@ struct Discord {
                         const JVal* nm = ch.get("name");
                         if (!id || !nm || !tp) continue;
                         if (tp->str == "0" || tp->str == "5")
-                            outC.push_back({id->str, "# " + nm->str, "texto", false});
+                            outC.push_back({id->str, "# " + nm->str, "texto", "", false});
                     }
                 } else err = format("Erro ao listar canais (%ld)", code);
             }
@@ -4560,12 +4560,9 @@ static void runAction(Action a, int arg) {
             Result rc = setsysGetTvSettings(&tvs);
             if (R_SUCCEEDED(rc)) {
                 int next = ((int)tvs.tv_resolution + 1) % 4;
-                const SetSysTvResolution mapRes[4] = {
-                    SetSysTvResolution_Auto, SetSysTvResolution_1080p,
-                    SetSysTvResolution_720p, SetSysTvResolution_480p
-                };
+                // SetSysTvResolution (Horizon OS): 0 = Auto, 1 = 1080p, 2 = 720p, 3 = 480p
                 const char* names[4] = {"Automático", "1080p", "720p", "480p"};
-                tvs.tv_resolution = mapRes[next];
+                tvs.tv_resolution = (s32)next;
                 rc = setsysSetTvSettings(&tvs);
                 if (R_SUCCEEDED(rc)) app.showToast(std::string("Resolução da TV: ") + names[next]);
             }
