@@ -39,7 +39,6 @@ static const float PI_F = 3.14159265f;
 
 static const SDL_Color WHITE = {255, 255, 255, 255};
 static const SDL_Color DARK  = {14, 16, 24, 255};
-static const SDL_Color GOLD  = {255, 205, 120, 255};
 
 // ============================================================================
 //  Utilidades
@@ -49,6 +48,14 @@ static SDL_Renderer* gRen = nullptr;
 static float         gTime = 0.0f;
 static int           gTheme = 0;  // 0 = PS5, 1 = PS4
 static int           gColor = 0;  // fundo PS4: azul, vermelho, roxo
+static bool          gWebpOk = false;
+static bool          gPsmOk = false;
+static bool          gNifmOk = false;
+static bool          gPdmOk = false;
+static bool          gNsOk = false;
+static bool          gAccOk = false;
+static u32           gPlayTimeGen = 0;
+static u32           gBatteryNext = 0;
 
 static float clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
 static float lerpf(float a, float b, float t) { return a + (b - a) * t; }
@@ -76,6 +83,93 @@ static bool fileExists(const std::string& p) {
     return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
 }
 static std::string titleHex(u64 id) { return format("%016" PRIX64, id); }
+
+static std::string detectImageExt(const void* data, size_t size) {
+    const unsigned char* m = (const unsigned char*)data;
+    if (size >= 3 && m[0] == 0xFF && m[1] == 0xD8 && m[2] == 0xFF) return ".jpg";
+    if (size >= 8 && m[0] == 0x89 && m[1] == 'P' && m[2] == 'N' && m[3] == 'G' &&
+        m[4] == 0x0D && m[5] == 0x0A && m[6] == 0x1A && m[7] == 0x0A) return ".png";
+    if (gWebpOk && size >= 12 && std::memcmp(m, "RIFF", 4) == 0 && std::memcmp(m + 8, "WEBP", 4) == 0) return ".webp";
+    return "";
+}
+
+static SDL_Surface* loadSurfaceFromMem(const void* data, size_t size) {
+    if (!data || size == 0 || size > 0x7FFFFFFFU) return nullptr;
+    SDL_RWops* rw = SDL_RWFromConstMem(data, (int)size);
+    if (!rw) return nullptr;
+    return IMG_Load_RW(rw, 1);
+}
+
+static std::string utf8Lower(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 'A' && c <= 'Z') {
+            out += (char)(c + 32);
+        } else if (c == 0xC3 && i + 1 < s.size()) {
+            unsigned char n = (unsigned char)s[i + 1];
+            if (n >= 0x80 && n <= 0x9E && n != 0x97) {
+                out += (char)0xC3;
+                out += (char)(n + 0x20);
+                i++;
+                continue;
+            }
+            out += (char)c;
+            out += (char)n;
+            i++;
+        } else {
+            out += (char)c;
+        }
+    }
+    return out;
+}
+
+static void appendUtf8(std::string& out, unsigned int cp) {
+    if (cp <= 0x7F) {
+        out += (char)cp;
+    } else if (cp <= 0x7FF) {
+        out += (char)(0xC0 | (cp >> 6));
+        out += (char)(0x80 | (cp & 0x3F));
+    } else if (cp <= 0xFFFF) {
+        out += (char)(0xE0 | (cp >> 12));
+        out += (char)(0x80 | ((cp >> 6) & 0x3F));
+        out += (char)(0x80 | (cp & 0x3F));
+    } else if (cp <= 0x10FFFF) {
+        out += (char)(0xF0 | (cp >> 18));
+        out += (char)(0x80 | ((cp >> 12) & 0x3F));
+        out += (char)(0x80 | ((cp >> 6) & 0x3F));
+        out += (char)(0x80 | (cp & 0x3F));
+    }
+}
+
+static bool hexQuad(const char* p, unsigned int& out) {
+    unsigned int v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = p[i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= (unsigned int)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (unsigned int)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (unsigned int)(c - 'A' + 10);
+        else return false;
+    }
+    out = v;
+    return true;
+}
+
+static std::string findMediaFile(const std::string& dir, const char* stem) {
+    const char* exts[4] = {".png", ".jpg", ".jpeg", ".webp"};
+    for (const char* ext : exts) {
+        std::string p = dir + "/" + stem + ext;
+        if (fileExists(p)) return p;
+    }
+    return "";
+}
+
+static void removeMediaFiles(const std::string& dir, const char* stem) {
+    const char* exts[4] = {".png", ".jpg", ".jpeg", ".webp"};
+    for (const char* ext : exts) remove((dir + "/" + stem + ext).c_str());
+}
 
 // ============================================================================
 //  Primitivas de desenho (cantos arredondados reais com anti-aliasing)
@@ -368,8 +462,8 @@ struct Audio {
 
     void loadSfx() {
         if (!ok) return;
+        for (int c = 1; c < 8; c++) Mix_HaltChannel(c);
         for (int i = 0; i < SFX_COUNT; i++) {
-            for (int c = 1; c < 8; c++) Mix_HaltChannel(c);
             if (chunk[i]) Mix_FreeChunk(chunk[i]);
             chunk[i] = nullptr;
             pcm[i].clear();
@@ -489,7 +583,7 @@ static void loadProfiles() {
 
     AccountUid uids[ACC_USER_LIST_SIZE];
     s32 total = 0;
-    if (R_SUCCEEDED(accountListAllUsers(uids, ACC_USER_LIST_SIZE, &total))) {
+    if (gAccOk && R_SUCCEEDED(accountListAllUsers(uids, ACC_USER_LIST_SIZE, &total))) {
         for (s32 i = 0; i < total; i++) {
             AccountProfile ap;
             if (R_FAILED(accountGetProfile(&ap, uids[i]))) continue;
@@ -503,8 +597,8 @@ static void loadProfiles() {
             u32 size = 0, out = 0;
             if (R_SUCCEEDED(accountProfileGetImageSize(&ap, &size)) && size > 0) {
                 std::vector<u8> buf(size);
-                if (R_SUCCEEDED(accountProfileLoadImage(&ap, buf.data(), size, &out))) {
-                    SDL_Surface* s = IMG_Load_RW(SDL_RWFromMem(buf.data(), (int)out), 1);
+                if (R_SUCCEEDED(accountProfileLoadImage(&ap, buf.data(), size, &out)) && out > 0) {
+                    SDL_Surface* s = loadSurfaceFromMem(buf.data(), out);
                     p.avatar = textureFromSurface(s);
                     if (s) SDL_FreeSurface(s);
                 }
@@ -572,7 +666,7 @@ static SDL_Surface* readNro(const std::string& path, std::string* name, std::str
         if (a.icon.size > 0 && a.icon.size < 2 * 1024 * 1024) {
             std::vector<u8> buf(a.icon.size);
             if (fseek(f, h.size + a.icon.offset, SEEK_SET) == 0 && fread(buf.data(), 1, buf.size(), f) == buf.size())
-                icon = IMG_Load_RW(SDL_RWFromMem(buf.data(), (int)buf.size()), 1);
+                icon = loadSurfaceFromMem(buf.data(), buf.size());
         }
         if (name && a.nacp.size >= sizeof(NacpStruct)) {
             NacpStruct* n = (NacpStruct*)std::malloc(sizeof(NacpStruct));
@@ -593,19 +687,19 @@ static void loadIcon(Item& it, SDL_Surface* original = nullptr) {
     if (it.blur) SDL_DestroyTexture(it.blur);
     it.icon = it.blur = nullptr;
     SDL_Surface* icon = nullptr;
-    std::string cover = std::string(MEDIA_DIR "/") + titleHex(it.id) + "/cover.png";
-    if (fileExists(cover)) icon = IMG_Load(cover.c_str());
+    std::string cover = findMediaFile(std::string(MEDIA_DIR "/") + titleHex(it.id), "cover");
+    if (!cover.empty()) icon = IMG_Load(cover.c_str());
     if (icon) {
         if (original) SDL_FreeSurface(original);
     } else if (original) {
         icon = original;
     } else if (it.kind == K_BREW) {
         icon = readNro(it.path, nullptr, nullptr, nullptr);
-    } else if (it.kind == K_GAME) {
+    } else if (it.kind == K_GAME && gNsOk) {
         NsApplicationControlData* ctl = (NsApplicationControlData*)std::malloc(sizeof(NsApplicationControlData));
         u64 size = 0;
         if (ctl && R_SUCCEEDED(nsGetApplicationControlData(NsApplicationControlSource_Storage, it.id, ctl, sizeof(*ctl), &size)) && size > sizeof(ctl->nacp))
-            icon = IMG_Load_RW(SDL_RWFromMem(ctl->icon, (int)std::min((size_t)(size - sizeof(ctl->nacp)), sizeof(ctl->icon))), 1);
+            icon = loadSurfaceFromMem(ctl->icon, std::min((size_t)(size - sizeof(ctl->nacp)), sizeof(ctl->icon)));
         std::free(ctl);
     }
     icon = shrink(icon, 256);
@@ -617,6 +711,7 @@ static void loadIcon(Item& it, SDL_Surface* original = nullptr) {
 }
 
 static void loadGames(void (*progress)(int)) {
+    if (!gNsOk) return;
     NsApplicationControlData* ctl = (NsApplicationControlData*)std::malloc(sizeof(NsApplicationControlData));
     if (!ctl) return;
     NsApplicationRecord records[32];
@@ -633,7 +728,7 @@ static void loadGames(void (*progress)(int)) {
                 readTitle(ctl->nacp, g.name, g.publisher);
                 g.version = std::string(ctl->nacp.display_version, strnlen(ctl->nacp.display_version, sizeof(ctl->nacp.display_version)));
                 size_t iconSize = std::min((size_t)(size - sizeof(ctl->nacp)), sizeof(ctl->icon));
-                if (iconSize > 0) icon = IMG_Load_RW(SDL_RWFromMem(ctl->icon, (int)iconSize), 1);
+                if (iconSize > 0) icon = loadSurfaceFromMem(ctl->icon, iconSize);
             }
             if (g.name.empty()) g.name = g.key;
             if (g.publisher.empty()) g.publisher = "Nintendo Switch";
@@ -655,17 +750,16 @@ static u64 hashPath(const std::string& p) {
 
 static void addBrew(const std::string& path, const std::string& self, void (*progress)(int)) {
     if (path.size() < 4 || strcasecmp(path.c_str() + path.size() - 4, ".nro") != 0) return;
-    if (path == self || path.find("PS5Launcher") != std::string::npos) return;
+    size_t slash = path.rfind('/');
+    std::string file = slash == std::string::npos ? path : path.substr(slash + 1);
+    if ((!self.empty() && path == self) || strcasecmp(file.c_str(), "PS5Launcher.nro") == 0) return;
     Item b;
     b.kind = K_BREW;
     b.tab = 2;
     b.path = b.key = path;
     b.id = hashPath(path);
     SDL_Surface* icon = readNro(path, &b.name, &b.publisher, &b.version);
-    if (b.name.empty()) {
-        std::string file = path.substr(path.rfind('/') + 1);
-        b.name = file.substr(0, file.size() - 4);
-    }
+    if (b.name.empty()) b.name = file.substr(0, file.size() - 4);
     if (b.publisher.empty()) b.publisher = "Homebrew";
     b.original = b.name;
     loadIcon(b, icon);
@@ -868,14 +962,14 @@ struct Wallpapers {
         curl_easy_cleanup(c);
         fclose(f);
 
-        // confere se realmente e uma imagem (JPEG ou PNG)
+        // confere se realmente e uma imagem suportada pelo SDL_image (JPEG, PNG ou WebP se habilitado)
         bool valid = false;
         if (res == CURLE_OK) {
             FILE* r = fopen(tmp.c_str(), "rb");
             if (r) {
-                unsigned char m[4] = {0};
-                if (fread(m, 1, 4, r) == 4)
-                    valid = (m[0] == 0xFF && m[1] == 0xD8) || (m[0] == 0x89 && m[1] == 'P' && m[2] == 'N' && m[3] == 'G') || std::memcmp(m, "RIFF", 4) == 0;
+                unsigned char m[12] = {0};
+                size_t got = fread(m, 1, sizeof(m), r);
+                valid = !detectImageExt(m, got).empty();
                 fclose(r);
             }
         }
@@ -905,21 +999,23 @@ struct Wallpapers {
 
     SDL_Surface* resolve(u64 id, bool force) {
         std::string hex = titleHex(id);
-        std::string local = std::string(MEDIA_DIR "/") + hex;
-        const std::string locals[3] = {local + "/bg.png", local + "/bg.jpg", local + "/bg.jpeg"};
-        for (const std::string& p : locals)
-            if (fileExists(p)) {
-                SDL_Surface* s = loadScaled(p);
-                if (s) return s;
-            }
+        std::string local = findMediaFile(std::string(MEDIA_DIR "/") + hex, "bg");
+        if (!local.empty()) {
+            SDL_Surface* s = loadScaled(local);
+            if (s) return s;
+        }
         std::string cache = std::string(CACHE_DIR "/") + hex + "_bg.jpg";
         if (!force && fileExists(cache)) {
             SDL_Surface* s = loadScaled(cache);
             if (s) return s;
             remove(cache.c_str());  // cache corrompido
         }
-        if (download(id, cache)) return loadScaled(cache);
-        return fileExists(cache) ? loadScaled(cache) : nullptr;
+        if (download(id, cache)) {
+            SDL_Surface* s = loadScaled(cache);
+            if (s) return s;
+            remove(cache.c_str());
+        }
+        return nullptr;
     }
 
     static int run(void* arg) {
@@ -1012,6 +1108,18 @@ struct Wallpapers {
         SDL_DestroyTexture(it->second);
         textures.erase(it);
         order.erase(std::remove(order.begin(), order.end(), id), order.end());
+    }
+
+    void clearMemory(SDL_Texture*& cur, SDL_Texture*& prev) {
+        for (auto& t : textures) {
+            if (cur == t.second) cur = nullptr;
+            if (prev == t.second) prev = nullptr;
+            SDL_DestroyTexture(t.second);
+        }
+        textures.clear();
+        order.clear();
+        failedAt.clear();
+        pending = 0;
     }
 
     SDL_Texture* get(u64 id) {
@@ -1231,9 +1339,26 @@ static std::string jsonString(const char*& p) {
         if (*p != '\\') { o += *p; continue; }
         if (!*++p) break;
         if (*p == 'u') {
-            for (int i = 0; i < 4 && p[1]; i++) p++;
-            o += '?';
-        } else o += (*p == 'n' || *p == 't') ? ' ' : *p;
+            unsigned int cp = 0;
+            if (hexQuad(p + 1, cp)) {
+                p += 4;
+                if (cp >= 0xD800 && cp <= 0xDBFF && p[1] == '\\' && p[2] == 'u') {
+                    unsigned int lo = 0;
+                    if (hexQuad(p + 3, lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                        cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                        p += 6;
+                    }
+                }
+                appendUtf8(o, cp);
+            } else {
+                o += '?';
+            }
+        } else if (*p == 'n') o += '\n';
+        else if (*p == 'r') o += '\r';
+        else if (*p == 't') o += '\t';
+        else if (*p == 'b') o += '\b';
+        else if (*p == 'f') o += '\f';
+        else o += *p;
     }
     if (*p == '"') p++;
     return o;
@@ -1331,7 +1456,7 @@ struct Job {
     SDL_Thread* thread = nullptr;
     SDL_atomic_t done, cancel;
     bool apply = false, hero = false, logo = false;
-    std::string key, term, source, dest, error;
+    std::string key, term, source, dest, ext, error;
     std::vector<ArtChoice> results;
 
     void search() {
@@ -1360,7 +1485,7 @@ struct Job {
             if (httpGet(t->str, "", img, &cancel) != 200) continue;
             ArtChoice a;
             a.source = u->str;
-            a.surf = shrink(IMG_Load_RW(SDL_RWFromConstMem(img.data(), (int)img.size()), 1), 420);
+            a.surf = shrink(loadSurfaceFromMem(img.data(), img.size()), 420);
             if (a.surf) results.push_back(a);
         }
         if (results.empty()) error = "Nenhuma imagem disponível";
@@ -1375,10 +1500,20 @@ struct Job {
             if (!f) { error = "Não foi possível abrir a imagem"; return; }
             char buf[16384];
             size_t n;
-            while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && memWrite(buf, 1, n, &img) == n) {}
+            while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+                if (memWrite(buf, 1, n, &img) != n) {
+                    fclose(f);
+                    error = "Imagem grande demais";
+                    return;
+                }
+            }
+            bool readErr = ferror(f) != 0;
             fclose(f);
+            if (readErr || img.empty()) { error = "Não foi possível abrir a imagem"; return; }
         }
-        SDL_Surface* test = IMG_Load_RW(SDL_RWFromConstMem(img.data(), (int)img.size()), 1);
+        ext = detectImageExt(img.data(), img.size());
+        if (ext.empty()) { error = "Formato de imagem não suportado"; return; }
+        SDL_Surface* test = loadSurfaceFromMem(img.data(), img.size());
         if (!test) { error = "Formato de imagem não suportado"; return; }
         SDL_FreeSurface(test);
         FILE* f = fopen(dest.c_str(), "wb");
@@ -1390,6 +1525,7 @@ struct Job {
 
     static int run(void* arg) {
         Job* j = (Job*)arg;
+        svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1U << 1);
         if (j->apply) j->save();
         else j->search();
         SDL_AtomicSet(&j->done, 1);
@@ -1397,8 +1533,10 @@ struct Job {
     }
 
     void start() {
+        if (busy()) return;
         SDL_AtomicSet(&done, 0);
         SDL_AtomicSet(&cancel, 0);
+        ext.clear();
         error.clear();
         results.clear();
         thread = SDL_CreateThreadWithStackSize(run, "arte", 512 * 1024, this);
@@ -1438,6 +1576,7 @@ struct App {
     bool running = true;
     bool locked = true;
     bool grid = false;
+    int lastGridPage = -1;
     float enter = 0, hx = 0, hy = 0;
     Screen screen = SCR_PROFILES;
     Focus focus = FOCUS_GAMES;
@@ -1457,7 +1596,6 @@ struct App {
     SDL_Texture* bgCur = nullptr;
     SDL_Texture* bgPrev = nullptr;
     Menu menu;
-    bool viewer = false;              // arte em tela cheia
     std::vector<std::string> album;   // capturas do console
     int albumPos = -1;
     SDL_Texture* albumTex = nullptr;
@@ -1611,14 +1749,20 @@ static void openAlbum() {
             if (e->d_name[0] == '.') continue;
             std::string p = cur.first + "/" + e->d_name;
             size_t n = strlen(e->d_name);
+            bool isDir = e->d_type == DT_DIR;
+            if (e->d_type == DT_UNKNOWN) {
+                struct stat st;
+                isDir = stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+            }
             if (n > 4 && strcasecmp(e->d_name + n - 4, ".jpg") == 0) app.album.push_back(p);
-            else if (cur.second < 4 && !strchr(e->d_name, '.')) dirs.push_back({p, cur.second + 1});
+            else if (cur.second < 4 && isDir) dirs.push_back({p, cur.second + 1});
         }
         closedir(d);
     }
     // nomes comecam com data e hora: mais recentes primeiro
     std::sort(app.album.begin(), app.album.end(), [](const std::string& a, const std::string& b) {
-        return a.substr(a.rfind('/')) > b.substr(b.rfind('/'));
+        size_t pa = a.rfind('/'), pb = b.rfind('/');
+        return (pa == std::string::npos ? a : a.substr(pa)) > (pb == std::string::npos ? b : b.substr(pb));
     });
     if (app.album.empty()) app.showToast("Nenhuma captura encontrada no cartão SD");
     else app.albumPos = 0;
@@ -1636,9 +1780,12 @@ static void showAlbum(int pos) {
 
 static void setGrid(bool on) {
     app.grid = on;
+    app.lastGridPage = -1;
     buildView(app.tab);
     app.game = 0;
     app.gameAnim = 0;
+    app.hx = 0;
+    app.hy = 0;
     app.selTime = 0;
     app.enter = 0;
     app.focus = FOCUS_GAMES;
@@ -1671,16 +1818,27 @@ static void launchGame() {
 
 static void clearCache() {
     DIR* d = opendir(CACHE_DIR);
-    if (!d) return;
-    std::vector<std::string> files;
-    while (dirent* e = readdir(d))
-        if (strstr(e->d_name, "_bg.jpg")) files.push_back(std::string(CACHE_DIR "/") + e->d_name);
-    closedir(d);
-    for (auto& f : files) remove(f.c_str());
-    gWalls.failedAt.clear();
+    if (d) {
+        std::vector<std::string> files;
+        while (dirent* e = readdir(d))
+            if (strstr(e->d_name, "_bg.")) files.push_back(std::string(CACHE_DIR "/") + e->d_name);
+        closedir(d);
+        for (auto& f : files) remove(f.c_str());
+    }
+    gWalls.clearMemory(app.bgCur, app.bgPrev);
+    app.bgT = 1.0f;
+}
+
+static void clampActiveProfile() {
+    if (gProfiles.empty()) app.activeProfile = 0;
+    else if (app.activeProfile < 0 || app.activeProfile >= (int)gProfiles.size()) app.activeProfile = 0;
+    int maxSel = (int)gProfiles.size();
+    if (app.profileSel < 0) app.profileSel = 0;
+    else if (app.profileSel > maxSel) app.profileSel = maxSel;
 }
 
 static void goProfiles() {
+    clampActiveProfile();
     app.screen = SCR_PROFILES;
     app.grid = false;
     app.powerFocus = false;
@@ -1699,21 +1857,19 @@ static void selectGame(int idx) {
 static void searchGame() {
     std::string q;
     if (!keyboard("Nome do jogo ou homebrew", q, 60)) return;
-    auto lower = [](std::string s) {
-        for (auto& c : s)
-            if (c >= 'A' && c <= 'Z') c += 32;
-        return s;
-    };
-    q = lower(q);
+    q = utf8Lower(q);
     for (int t = 0; t < 3; t++) {
         app.grid = true;
         buildView(t);
         for (size_t i = 0; i < gView.size(); i++)
-            if (lower(gItems[gView[i]].name).find(q) != std::string::npos) {
+            if (utf8Lower(gItems[gView[i]].name).find(q) != std::string::npos) {
                 setTab(t);
                 if (i >= 8) { app.grid = true; buildView(t); }
                 app.game = (int)i;
                 app.gameAnim = (float)i;
+                app.lastGridPage = (int)i / 18;
+                app.hx = (float)((int)i % 18 % 6);
+                app.hy = (float)((int)i % 18 / 6);
                 return;
             }
     }
@@ -1729,7 +1885,7 @@ static std::string mediaDir(const Item& it) {
 }
 
 static void removeBackgrounds(const std::string& dir) {
-    for (const char* n : {"/bg.png", "/bg.jpg", "/bg.jpeg"}) remove((dir + n).c_str());
+    removeMediaFiles(dir, "bg");
 }
 
 static void freeArt() {
@@ -1783,7 +1939,7 @@ static void localArt() {
 }
 
 static void applyArt() {
-    if (app.artItem < 0 || app.artSel >= (int)app.art.size()) return;
+    if (app.artItem < 0 || app.artItem >= (int)gItems.size() || app.artSel < 0 || app.artSel >= (int)app.art.size()) return;
     Item& it = gItems[app.artItem];
     std::string dir = mediaDir(it);
     gJob.apply = true;
@@ -1808,9 +1964,15 @@ struct Logos {
     u64 wanted = 0, done = 0, busy = 0;
     bool hasDone = false;
     SDL_Surface* surf = nullptr;
-    u32 gen = 0, doneGen = 0;
+    u32 doneGen = 0;
+    std::map<u64, u32> itemGen;
     // somente thread principal
     std::map<u64, Entry> cache;
+
+    u32 genOf(u64 id) const {
+        auto it = itemGen.find(id);
+        return it == itemGen.end() ? 0 : it->second;
+    }
 
     static int run(void* arg) {
         Logos* l = (Logos*)arg;
@@ -1820,12 +1982,12 @@ struct Logos {
             while (!l->quit && (!l->wanted || l->hasDone)) SDL_CondWait(l->cond, l->mtx);
             if (l->quit) break;
             u64 id = l->wanted;
-            u32 g = l->gen;
+            u32 g = l->genOf(id);
             l->wanted = 0;
             l->busy = id;
             SDL_UnlockMutex(l->mtx);
-            std::string p = std::string(MEDIA_DIR "/") + titleHex(id) + "/logo.png";
-            SDL_Surface* s = fileExists(p) ? shrink(IMG_Load(p.c_str()), 420) : nullptr;
+            std::string p = findMediaFile(std::string(MEDIA_DIR "/") + titleHex(id), "logo");
+            SDL_Surface* s = !p.empty() ? shrink(IMG_Load(p.c_str()), 420) : nullptr;
             SDL_LockMutex(l->mtx);
             l->busy = 0;
             l->done = id;
@@ -1869,7 +2031,7 @@ struct Logos {
         bool got = hasDone;
         u64 id = done;
         SDL_Surface* s = surf;
-        bool stale = doneGen != gen;
+        bool stale = got && doneGen != genOf(id);
         hasDone = false;
         surf = nullptr;
         SDL_CondSignal(cond);
@@ -1891,7 +2053,7 @@ struct Logos {
     void drop(u64 id) {
         if (mtx) {
             SDL_LockMutex(mtx);
-            gen++;  // invalida leitura em andamento
+            itemGen[id]++;  // invalida apenas leituras deste jogo
             SDL_UnlockMutex(mtx);
         }
         auto it = cache.find(id);
@@ -1921,18 +2083,27 @@ static void pollJob() {
     if (!gJob.finished()) return;
     bool cancelled = SDL_AtomicGet(&gJob.cancel) != 0;
     if (gJob.apply) {
+        app.picker = false;
+        if (app.artItem < 0 || app.artItem >= (int)gItems.size()) {
+            remove(gJob.dest.c_str());
+            return;
+        }
         Item& it = gItems[app.artItem];
         std::string dir = mediaDir(it);
-        app.picker = false;
         if (cancelled || !gJob.error.empty()) {
             remove(gJob.dest.c_str());
             if (!cancelled) app.showToast(gJob.error);
             return;
         }
-        std::string final = dir + (gJob.logo ? "/logo.png" : gJob.hero ? "/bg.png" : "/cover.png");
-        if (gJob.hero) removeBackgrounds(dir);
-        else remove(final.c_str());
-        rename(gJob.dest.c_str(), final.c_str());
+        const char* stem = gJob.logo ? "logo" : gJob.hero ? "bg" : "cover";
+        std::string ext = gJob.ext.empty() ? ".png" : gJob.ext;
+        std::string final = dir + "/" + stem + ext;
+        removeMediaFiles(dir, stem);
+        if (rename(gJob.dest.c_str(), final.c_str()) != 0) {
+            remove(gJob.dest.c_str());
+            app.showToast("Não foi possível salvar a imagem no cartão SD");
+            return;
+        }
         if (gJob.logo) gLogos.drop(it.id);
         else if (gJob.hero) gWalls.invalidate(it.id, app.bgCur, app.bgPrev);
         else {
@@ -1954,6 +2125,7 @@ static void addUser() {
     Result rc = pselShowUserCreator();
     if (R_FAILED(rc)) { app.showToast(format("Crie em Configurações do console > Usuários (0x%X)", rc)); return; }
     loadProfiles();
+    clampActiveProfile();
     app.profileSel = (int)gProfiles.size();
 }
 
@@ -2035,7 +2207,7 @@ static void runAction(Action a, int arg) {
             NifmInternetConnectionStatus st;
             u32 bars = 0;
             std::string info = "Sem conexão";
-            if (R_SUCCEEDED(nifmGetInternetConnectionStatus(&type, &bars, &st)) && st == NifmInternetConnectionStatus_Connected)
+            if (gNifmOk && R_SUCCEEDED(nifmGetInternetConnectionStatus(&type, &bars, &st)) && st == NifmInternetConnectionStatus_Connected)
                 info = type == NifmInternetConnectionType_WiFi ? format("Wi-Fi conectado, sinal %u de 3", bars) : "Conectado por cabo";
             openMenu("Rede", {info}, {{"Fechar", ACT_CLOSE}});
             break;
@@ -2058,14 +2230,16 @@ static void runAction(Action a, int arg) {
                          {{"Buscar no SteamGridDB", ACT_SRC_SGDB}, {"Minhas imagens", ACT_SRC_LOCAL}, {"Cancelar", ACT_CLOSE}});
             }
             break;
-        case ACT_SRC_SGDB: searchArt(gItems[app.artItem].name); break;
+        case ACT_SRC_SGDB:
+            if (app.artItem >= 0 && app.artItem < (int)gItems.size()) searchArt(gItems[app.artItem].name);
+            break;
         case ACT_SRC_LOCAL: localArt(); break;
         case ACT_RESTORE_ART:
             if (g) {
                 std::string dir = mediaDir(*g);
                 removeBackgrounds(dir);
-                remove((dir + "/cover.png").c_str());
-                remove((dir + "/logo.png").c_str());
+                removeMediaFiles(dir, "cover");
+                removeMediaFiles(dir, "logo");
                 gLogos.drop(g->id);
                 gWalls.invalidate(g->id, app.bgCur, app.bgPrev);
                 if (app.bgCur == g->blur) app.bgCur = nullptr;
@@ -2186,7 +2360,7 @@ static void handleInput(u64 k) {
         if (dn && app.artSel < n - 1) { app.artSel = std::min(n - 1, app.artSel + cols); gAudio.play(SFX_MOVE); }
         if (b) { app.picker = false; freeArt(); gAudio.play(SFX_BACK); }
         else if (a && n) { gAudio.play(SFX_SELECT); applyArt(); }
-        else if (k & HidNpadButton_Y) {
+        else if ((k & HidNpadButton_Y) && app.artItem >= 0 && app.artItem < (int)gItems.size()) {
             std::string term = gItems[app.artItem].name;
             if (keyboard("Nome do jogo no SteamGridDB", term, 80)) searchArt(term);
         }
@@ -2197,10 +2371,6 @@ static void handleInput(u64 k) {
         if (left && app.albumPos > 0) showAlbum(app.albumPos - 1);
         else if (right && app.albumPos < n - 1) showAlbum(app.albumPos + 1);
         if (b) { showAlbum(-1); gAudio.play(SFX_BACK); }
-        return;
-    }
-    if (app.viewer) {
-        if (a || b) { app.viewer = false; gAudio.play(SFX_BACK); }
         return;
     }
 
@@ -2342,6 +2512,12 @@ static void update(float dt) {
     app.enter = approachf(app.enter, 1, 7, dt);
     app.hx = approachf(app.hx, (float)(app.game % 18 % 6), 18, dt);
     app.hy = approachf(app.hy, (float)(app.game % 18 / 6), 18, dt);
+    int gridPage = app.game / 18;
+    if (app.lastGridPage != gridPage) {
+        app.lastGridPage = gridPage;
+        app.hx = (float)(app.game % 18 % 6);
+        app.hy = (float)(app.game % 18 / 6);
+    }
     app.bgT = std::min(1.0f, app.bgT + dt * 2.2f);
 
     if (app.launchTime > 0) {
@@ -2539,12 +2715,14 @@ static void renderTopBar() {
         }
     }
     drawText(clockText(), SCREEN_W - 48, 27, 24, WHITE, 2);
-    static u32 battery = 0, next = 0;
-    if (SDL_GetTicks() >= next) {
-        psmGetBatteryChargePercentage(&battery);
-        next = SDL_GetTicks() + 5000;
+    if (gPsmOk) {
+        static u32 battery = 0;
+        if (SDL_GetTicks() >= gBatteryNext) {
+            psmGetBatteryChargePercentage(&battery);
+            gBatteryNext = SDL_GetTicks() + 5000;
+        }
+        drawText(format("%u%%", battery), 950, 30, 20, WHITE, 2);
     }
-    drawText(format("%u%%", battery), 950, 30, 20, WHITE, 2);
 }
 
 // quadrado de um item (capa, ou desenho para itens sem imagem)
@@ -2628,16 +2806,18 @@ static void renderCard(SDL_FRect r, bool focused, const std::string& title) {
 // tempo de jogo do item selecionado (consulta guardada em cache)
 static std::string playTime(const Item& g) {
     static u64 last = 0;
+    static u32 lastGen = 0;
     static std::string text;
-    if (g.kind != K_GAME) return "";
-    if (g.id == last) return text;
+    if (!gPdmOk || g.kind != K_GAME) return "";
+    if (g.id == last && gPlayTimeGen == lastGen) return text;
     last = g.id;
+    lastGen = gPlayTimeGen;
     text.clear();
     PdmPlayStatistics st;
     if (R_SUCCEEDED(pdmqryQueryPlayStatisticsByApplicationId(g.id, false, &st))) {
         u64 min = st.playtime / 60000000000ULL;
-        if (min >= 60) text = format("  •  %" PRIu64 " h jogadas", (uint64_t)(min / 60));
-        else if (min > 0) text = format("  •  %" PRIu64 " min jogados", (uint64_t)min);
+        if (min >= 60) text = format("%" PRIu64 " h jogadas", (uint64_t)(min / 60));
+        else if (min > 0) text = format("%" PRIu64 " min jogados", (uint64_t)min);
     }
     return text;
 }
@@ -2649,6 +2829,7 @@ static void drawFit(SDL_Texture* t, SDL_FRect box, int alpha) {
     SDL_FRect d = {box.x, box.y + box.h - h * z, w * z, h * z};
     SDL_SetTextureAlphaMod(t, alpha);
     SDL_RenderCopyF(gRen, t, nullptr, &d);
+    SDL_SetTextureAlphaMod(t, 255);
 }
 
 static void renderDetails() {
@@ -2680,7 +2861,8 @@ static void renderDetails() {
     SDL_FRect c1 = {64, cy, 420, 150};
     SDL_FRect c2 = {508, cy, 420, 150};
     renderCard(c1, app.focus == FOCUS_CARDS && app.cardSel == 0, "Sua atividade");
-    drawText(app.selTime > 0.25f && !playTime(g).empty() ? playTime(g).substr(playTime(g).find_first_not_of(" \xE2\x80\xA2")) : std::string("Sem registro"), c1.x + 20, c1.y + 54, 18, rgba(220, 224, 240, 230));
+    std::string pt = app.selTime > 0.25f ? playTime(g) : "";
+    drawText(!pt.empty() ? pt : std::string("Sem registro"), c1.x + 20, c1.y + 54, 18, rgba(220, 224, 240, 230));
     drawText(ellipsize(g.publisher, 16, false, 380), c1.x + 20, c1.y + 82, 16, rgba(180, 188, 210, 220));
     drawText(g.kind == K_BREW ? std::string("Homebrew") : "Title ID: " + titleHex(g.id), c1.x + 20, c1.y + 108, 16, rgba(180, 188, 210, 220));
 
@@ -2735,6 +2917,14 @@ static void renderTopPS4() {
     }
     drawText(ellipsize(gProfiles[app.activeProfile].name, 18, false, 220), 48, 28, 18, WHITE);
     drawText(clockText(), SCREEN_W - 48, 28, 22, WHITE, 2);
+    if (gPsmOk) {
+        static u32 battery = 0;
+        if (SDL_GetTicks() >= gBatteryNext) {
+            psmGetBatteryChargePercentage(&battery);
+            gBatteryNext = SDL_GetTicks() + 5000;
+        }
+        drawText(format("%u%%", battery), SCREEN_W - 126, 30, 19, WHITE, 2);
+    }
 }
 
 static void renderClassic() {
@@ -2764,7 +2954,10 @@ static void renderClassic() {
     drawText(ellipsize(g.name, 22, true, 690), tx, py + 56, 22, withAlpha(WHITE, in), 0, true);
     std::string info = g.kind >= K_FOLDER ? "Coleção" : g.publisher + (g.version.empty() ? "" : "  •  v" + g.version);
     drawText(ellipsize(info, 19, false, 690), tx, py + 100, 19, withAlpha(WHITE, in * 0.85f));
-    if (app.selTime > 0.25f) drawText(playTime(g), tx, py + 138, 19, withAlpha(WHITE, in * 0.85f));
+    if (app.selTime > 0.25f) {
+        std::string pt = playTime(g);
+        if (!pt.empty()) drawText(pt, tx, py + 138, 19, withAlpha(WHITE, in * 0.85f));
+    }
     drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Grade"}});
 }
 
@@ -2800,7 +2993,8 @@ static void shade(int a) {
 static void renderPicker() {
     shade(240);
     drawText(app.artLogo ? "Escolha o logo" : app.artHero ? "Escolha o fundo" : "Escolha a capa", 64, 36, 32, WHITE, 0, true);
-    drawText(ellipsize(gItems[app.artItem].name, 20, false, 800), 64, 84, 20, rgba(190, 198, 220, 230));
+    if (app.artItem >= 0 && app.artItem < (int)gItems.size())
+        drawText(ellipsize(gItems[app.artItem].name, 20, false, 800), 64, 84, 20, rgba(190, 198, 220, 230));
     int n = (int)app.art.size(), wide = app.artHero || app.artLogo, cols = wide ? 2 : 5, rows = wide ? 3 : 2;
     float cw = wide ? 560.0f : 208.0f, ch = wide ? 156.0f : 208.0f, gap = 28;
     float x0 = (SCREEN_W - cols * cw - (cols - 1) * gap) / 2, y0 = 134;
@@ -2854,6 +3048,7 @@ static void renderOverlays() {
             drawText(m.items[i].label, r.x + 68, r.y + 15, 22, WHITE);
             line(r.x + 68, r.y + 59, r.x + r.w, r.y + 59, 1.0f, rgba(255, 255, 255, 45));
         }
+        drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_B, "Voltar"}});
     } else if (app.menu.open && app.menu.full) {
         shade(248);
         const Menu& m = app.menu;
@@ -2869,6 +3064,7 @@ static void renderOverlays() {
             drawText(m.items[i].label, r.x + 28, r.y + 17, 23, WHITE);
             line(r.x, r.y + 67, r.x + r.w, r.y + 67, 1.0f, rgba(255, 255, 255, 30));
         }
+        drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_B, "Voltar"}});
     } else if (app.menu.open) {
         shade(170);
         const Menu& m = app.menu;
@@ -2934,7 +3130,11 @@ static void renderLock() {
 }
 
 static void onApplet(AppletHookType hook, void*) {
-    if (hook == AppletHookType_OnResume) app.locked = true;
+    if (hook == AppletHookType_OnResume) {
+        app.locked = true;
+        gPlayTimeGen++;
+        gBatteryNext = 0;
+    }
 }
 
 static void loadingScreen(int count) {
@@ -2951,13 +3151,13 @@ static void loadingScreen(int count) {
 //  main
 // ============================================================================
 int main(int argc, char** argv) {
-    romfsInit();
-    plInitialize(PlServiceType_User);
-    nsInitialize();
-    nifmInitialize(NifmServiceType_User);
-    psmInitialize();
-    accountInitialize(AccountServiceType_System);
-    bool pdm = R_SUCCEEDED(pdmqryInitialize());
+    bool romfsOk = R_SUCCEEDED(romfsInit());
+    bool plOk = R_SUCCEEDED(plInitialize(PlServiceType_User));
+    gNsOk = R_SUCCEEDED(nsInitialize());
+    gNifmOk = R_SUCCEEDED(nifmInitialize(NifmServiceType_User));
+    gPsmOk = R_SUCCEEDED(psmInitialize());
+    gAccOk = R_SUCCEEDED(accountInitialize(AccountServiceType_System));
+    gPdmOk = R_SUCCEEDED(pdmqryInitialize());
     bool sockets = R_SUCCEEDED(socketInitializeDefault());
     bool curlOk = sockets && curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK;
 
@@ -2973,24 +3173,26 @@ int main(int argc, char** argv) {
     bool ok = SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) == 0;
     if (ok) {
         SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
-        IMG_Init(IMG_INIT_PNG | IMG_INIT_JPG);
+        int imgFlags = IMG_Init(IMG_INIT_PNG | IMG_INIT_JPG | IMG_INIT_WEBP);
+        gWebpOk = (imgFlags & IMG_INIT_WEBP) != 0;
         TTF_Init();
         Mix_Init(MIX_INIT_OGG);
         gWindow = SDL_CreateWindow("PS5Launcher", 0, 0, SCREEN_W, SCREEN_H, SDL_WINDOW_SHOWN);
         if (gWindow) gRen = SDL_CreateRenderer(gWindow, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-        ok = gRen && R_SUCCEEDED(plGetSharedFontByType(&gFontData, PlSharedFontType_Standard));
+        ok = gRen && plOk && R_SUCCEEDED(plGetSharedFontByType(&gFontData, PlSharedFontType_Standard));
     }
 
     if (ok) {
         SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_BLEND);
         srand((unsigned)time(nullptr));
         PlFontData ext;
-        if (R_SUCCEEDED(plGetSharedFontByType(&ext, PlSharedFontType_NintendoExt)))
+        if (plOk && R_SUCCEEDED(plGetSharedFontByType(&ext, PlSharedFontType_NintendoExt)))
             gExtFont = TTF_OpenFontRW(SDL_RWFromConstMem(ext.address, (int)ext.size), 1, 22);
         createGlow();
         initParticles();
         loadingScreen(0);
         loadProfiles();
+        clampActiveProfile();
         loadGames(loadingScreen);
         loadHomebrews(argc > 0 ? argv[0] : "", loadingScreen);
         addSystem(K_ALBUM, "sys:album", "Álbum", 0xFF00000000000001ULL);
@@ -3018,7 +3220,6 @@ int main(int argc, char** argv) {
         Uint64 last = SDL_GetPerformanceCounter();
         const double freq = (double)SDL_GetPerformanceFrequency();
 
-        float idle = 0;
         while (app.running && appletMainLoop()) {
             Uint64 now = SDL_GetPerformanceCounter();
             float dt = clampf((float)((now - last) / freq), 0.0f, 0.1f);
@@ -3030,7 +3231,6 @@ int main(int argc, char** argv) {
                 if (e.type == SDL_QUIT) app.running = false;
 
             input.update(dt);
-            idle = (input.down || input.held) ? 0.0f : idle + dt;
             handleInput(input.down);
             update(dt);
 
@@ -3081,12 +3281,12 @@ int main(int argc, char** argv) {
 
     if (curlOk) curl_global_cleanup();
     if (sockets) socketExit();
-    if (pdm) pdmqryExit();
-    accountExit();
-    nsExit();
-    nifmExit();
-    psmExit();
-    plExit();
-    romfsExit();
+    if (gPdmOk) pdmqryExit();
+    if (gAccOk) accountExit();
+    if (gNsOk) nsExit();
+    if (gNifmOk) nifmExit();
+    if (gPsmOk) psmExit();
+    if (plOk) plExit();
+    if (romfsOk) romfsExit();
     return 0;
 }
