@@ -2747,6 +2747,39 @@ static void addUser() {
     app.profileSel = (int)gProfiles.size();
 }
 
+// ============================================================================
+//  Entrada
+// ============================================================================
+struct Input {
+    PadState pad;
+    u64 down = 0;
+    float hold = 0;
+    u64 held = 0;
+
+    void init() {
+        padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+        padInitializeDefault(&pad);
+    }
+    // inclui auto-repeticao nas direcoes
+    void update(float dt) {
+        padUpdate(&pad);
+        down = padGetButtonsDown(&pad);
+        const u64 dirs = HidNpadButton_AnyLeft | HidNpadButton_AnyRight | HidNpadButton_AnyUp | HidNpadButton_AnyDown;
+        u64 now = padGetButtons(&pad) & dirs;
+        if (now && now == held) {
+            hold += dt;
+            if (hold > 0.38f) {
+                down |= now;
+                hold -= 0.11f;
+            }
+        } else {
+            hold = 0;
+            held = now;
+        }
+    }
+};
+static Input gInput;
+
 static void runAction(Action a, int arg) {
     Item* g = current();
     int sel = app.menu.sel;
@@ -2918,41 +2951,6 @@ static void runAction(Action a, int arg) {
         default: break;
     }
 }
-
-// ============================================================================
-//  Entrada
-// ============================================================================
-struct Input {
-    PadState pad;
-    u64 down = 0;
-    float hold = 0;
-    u64 held = 0;
-
-    void init() {
-        padConfigureInput(1, HidNpadStyleSet_NpadStandard);
-        padInitializeDefault(&pad);
-    }
-    // inclui auto-repeticao nas direcoes
-    void update(float dt) {
-        padUpdate(&pad);
-        down = padGetButtonsDown(&pad);
-        const u64 dirs = HidNpadButton_AnyLeft | HidNpadButton_AnyRight | HidNpadButton_AnyUp | HidNpadButton_AnyDown;
-        u64 now = padGetButtons(&pad) & dirs;
-        if (now && now == held) {
-            hold += dt;
-            if (hold > 0.38f) {
-                down |= now;
-                hold -= 0.11f;
-            }
-        } else {
-            hold = 0;
-            held = now;
-        }
-    }
-};
-static Input gInput;
-
-static void runAction(Action a, int arg);
 
 static void handleInput(u64 k) {
     bool left = k & HidNpadButton_AnyLeft, right = k & HidNpadButton_AnyRight;
