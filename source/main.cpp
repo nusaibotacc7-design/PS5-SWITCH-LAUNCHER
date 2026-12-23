@@ -47,7 +47,7 @@ static const SDL_Color DARK  = {14, 16, 24, 255};
 static SDL_Window*   gWindow = nullptr;
 static SDL_Renderer* gRen = nullptr;
 static float         gTime = 0.0f;
-static int           gTheme = 0;  // 0 = PS5, 1 = PS4
+static int           gTheme = 0;  // 0 = PS5, 1 = PS4, 2 = Moderno
 static int           gColor = 0;  // fundo PS4: azul, vermelho, roxo
 static bool          gWebpOk = false;
 static bool          gPsmOk = false;
@@ -424,6 +424,7 @@ struct Audio {
     bool sfxOn = true;
     bool musicOn = true;
     int volumePct = 100;
+    int musicVolPct = 100;
     int rate = 48000;
     int channels = 2;
     Mix_Chunk* chunk[SFX_COUNT] = {};
@@ -505,29 +506,96 @@ struct Audio {
         }
     }
 
-    // Pad ambiente quente estilo PS5 em loop perfeito (ciclos inteiros)
+    static const char* themeDir() {
+        return gTheme == 1 ? "ps4/" : gTheme == 2 ? "modern/" : "ps5/";
+    }
+
+    // Pad ambiente distinto e fiel para cada tema em loop perfeito (16s)
     void synthAmbient() {
         const float len = 16.0f;
         int frames = (int)(len * rate);
         ambientPcm.resize(frames * channels);
-        // Acorde etereo quente Fmaj9 (graves aveludados + quintas suaves)
-        const float base[5] = {87.31f, 130.81f, 164.81f, 196.00f, 246.94f};
-        float f[5];
-        for (int k = 0; k < 5; k++) f[k] = std::round(base[k] * len) / len;
         float lp[2] = {0.0f, 0.0f};
-        const float lpAlpha = clampf(2.0f * PI_F * 680.0f / rate, 0.01f, 0.5f);
-        for (int i = 0; i < frames; i++) {
-            float t = (float)i / rate;
-            for (int c = 0; c < channels; c++) {
-                float s = 0.0f;
-                for (int k = 0; k < 5; k++) {
-                    float lfo = 0.58f + 0.42f * std::sin(2 * PI_F * t * (k + 1) / len + k * 1.4f + c * 1.05f);
-                    float w = 2 * PI_F * f[k] * t + (c == 1 ? 0.08f * k : 0.0f);
-                    s += (std::sin(w) + 0.14f * std::sin(w * 2.0f)) * lfo * (0.048f - k * 0.006f);
+        float lpAlpha = clampf(2.0f * PI_F * 680.0f / rate, 0.01f, 0.5f);
+
+        if (gTheme == 1) {
+            // Tema 1 (PS4): pad ambiental profundo, calmo, ondas graves suaves (Cmaj7 grave)
+            const float base[5] = {65.41f, 98.00f, 123.47f, 130.81f, 196.00f};
+            float f[5];
+            for (int k = 0; k < 5; k++) f[k] = std::round(base[k] * len) / len;
+            lpAlpha = clampf(2.0f * PI_F * 480.0f / rate, 0.01f, 0.5f);
+            for (int i = 0; i < frames; i++) {
+                float t = (float)i / rate;
+                float wave = 0.72f + 0.28f * std::sin(2 * PI_F * t * 2.0f / len);
+                for (int c = 0; c < channels; c++) {
+                    float s = 0.0f;
+                    for (int k = 0; k < 5; k++) {
+                        float lfo = 0.55f + 0.45f * std::sin(2 * PI_F * t * (k + 1) / len + k * 1.1f + c * 0.9f);
+                        float w = 2 * PI_F * f[k] * t + (c == 1 ? 0.12f * k : 0.0f);
+                        s += (std::sin(w) + 0.08f * std::sin(w * 2.0f)) * lfo * (0.056f - k * 0.008f);
+                    }
+                    s *= wave;
+                    int ch = c < 2 ? c : 0;
+                    lp[ch] += (s - lp[ch]) * lpAlpha;
+                    ambientPcm[i * channels + c] = (Sint16)(clampf(lp[ch], -1, 1) * 32000);
                 }
-                int ch = c < 2 ? c : 0;
-                lp[ch] += (s - lp[ch]) * lpAlpha;
-                ambientPcm[i * channels + c] = (Sint16)(clampf(lp[ch], -1, 1) * 32000);
+            }
+        } else if (gTheme == 2) {
+            // Tema 2 (Moderno): atmosfera minimalista futurista limpa com pulso grave suave e notas espaciais
+            const float base[4] = {73.42f, 110.00f, 146.83f, 220.00f};
+            const float bell[4] = {440.00f, 554.37f, 659.25f, 880.00f};
+            float f[4], fb[4];
+            for (int k = 0; k < 4; k++) {
+                f[k] = std::round(base[k] * len) / len;
+                fb[k] = std::round(bell[k] * len) / len;
+            }
+            lpAlpha = clampf(2.0f * PI_F * 920.0f / rate, 0.01f, 0.5f);
+            for (int i = 0; i < frames; i++) {
+                float t = (float)i / rate;
+                float pulse = 0.78f + 0.22f * std::sin(2 * PI_F * t * 4.0f / len);
+                for (int c = 0; c < channels; c++) {
+                    float s = 0.0f;
+                    for (int k = 0; k < 4; k++) {
+                        float w = 2 * PI_F * f[k] * t + (c == 1 ? 0.06f * k : 0.0f);
+                        s += std::sin(w) * (k == 0 ? 0.055f * pulse : 0.028f);
+                    }
+                    // notas espaciais muito sutis em ciclos suaves
+                    for (int k = 0; k < 4; k++) {
+                        float phaseT = std::fmod(t + k * 4.0f, len);
+                        if (phaseT < 3.5f) {
+                            float env = std::sin(phaseT / 3.5f * PI_F);
+                            env = env * env * 0.014f;
+                            float pan = ((k + c) % 2 == 0) ? 1.0f : 0.6f;
+                            s += std::sin(2 * PI_F * fb[k] * t) * env * pan;
+                        }
+                    }
+                    int ch = c < 2 ? c : 0;
+                    lp[ch] += (s - lp[ch]) * lpAlpha;
+                    ambientPcm[i * channels + c] = (Sint16)(clampf(lp[ch], -1, 1) * 32000);
+                }
+            }
+        } else {
+            // Tema 0 (PS5): pad etereo espacial quente e cristalino (Fmaj9 + brilho lento)
+            const float base[5] = {87.31f, 130.81f, 164.81f, 196.00f, 246.94f};
+            const float shim = std::round(523.25f * len) / len;
+            float f[5];
+            for (int k = 0; k < 5; k++) f[k] = std::round(base[k] * len) / len;
+            lpAlpha = clampf(2.0f * PI_F * 760.0f / rate, 0.01f, 0.5f);
+            for (int i = 0; i < frames; i++) {
+                float t = (float)i / rate;
+                float sLfo = 0.5f + 0.5f * std::sin(2 * PI_F * t * 1.0f / len);
+                for (int c = 0; c < channels; c++) {
+                    float s = 0.0f;
+                    for (int k = 0; k < 5; k++) {
+                        float lfo = 0.58f + 0.42f * std::sin(2 * PI_F * t * (k + 1) / len + k * 1.4f + c * 1.05f);
+                        float w = 2 * PI_F * f[k] * t + (c == 1 ? 0.08f * k : 0.0f);
+                        s += (std::sin(w) + 0.14f * std::sin(w * 2.0f)) * lfo * (0.048f - k * 0.006f);
+                    }
+                    s += std::sin(2 * PI_F * shim * t + c * 0.3f) * (0.008f + 0.010f * sLfo);
+                    int ch = c < 2 ? c : 0;
+                    lp[ch] += (s - lp[ch]) * lpAlpha;
+                    ambientPcm[i * channels + c] = (Sint16)(clampf(lp[ch], -1, 1) * 32000);
+                }
             }
         }
     }
@@ -551,16 +619,36 @@ struct Audio {
             pcm[i].clear();
         }
         const char* names[SFX_COUNT] = {"move.wav", "select.wav", "back.wav", "tab.wav"};
+        const char* dir = themeDir();
         for (int i = 0; i < SFX_COUNT; i++) {
-            std::string p = findSfx((std::string(gTheme ? "ps4/" : "ps5/") + names[i]).c_str());
-            if (p.empty() && !gTheme) p = findSfx(names[i]);
+            std::string p = findSfx((std::string(dir) + names[i]).c_str());
+            if (p.empty() && gTheme != 1) p = findSfx(names[i]);
             if (!p.empty()) chunk[i] = Mix_LoadWAV(p.c_str());
         }
-        if (s16 && gTheme) {
+        if (s16 && gTheme == 1) {
             if (!chunk[SFX_MOVE]) synth(pcm[SFX_MOVE], 0.08f, {{988, 0, 0.07f, 0.18f, 55}});
             if (!chunk[SFX_SELECT]) synth(pcm[SFX_SELECT], 0.35f, {{660, 0, 0.14f, 0.2f, 18}, {990, 0.08f, 0.24f, 0.18f, 14}});
             if (!chunk[SFX_BACK]) synth(pcm[SFX_BACK], 0.22f, {{494, 0, 0.1f, 0.2f, 24}, {330, 0.06f, 0.14f, 0.2f, 20}});
             if (!chunk[SFX_TAB]) synth(pcm[SFX_TAB], 0.2f, {{740, 0, 0.1f, 0.16f, 28}, {1110, 0.04f, 0.12f, 0.12f, 28}});
+        } else if (s16 && gTheme == 2) {
+            // Timbre Moderno: limpo, percussivo suave e minimalista
+            if (!chunk[SFX_MOVE])
+                synth(pcm[SFX_MOVE], 0.06f,
+                      {Note(720.0f, 520.0f, 0.0f, 0.042f, 0.18f, 68.0f, 0.002f, 0.08f, 0.04f)},
+                      2200.0f, 0.012f, 0.06f, false);
+            if (!chunk[SFX_SELECT])
+                synth(pcm[SFX_SELECT], 0.32f,
+                      {Note(440.0f, 440.0f, 0.0f, 0.22f, 0.16f, 14.0f, 0.005f, 0.12f, 0.05f),
+                       Note(659.25f, 659.25f, 0.016f, 0.24f, 0.13f, 14.0f, 0.006f, 0.08f, 0.0f)},
+                      2600.0f, 0.040f, 0.16f, true);
+            if (!chunk[SFX_BACK])
+                synth(pcm[SFX_BACK], 0.16f,
+                      {Note(392.0f, 261.63f, 0.0f, 0.12f, 0.20f, 28.0f, 0.004f, 0.08f, 0.03f)},
+                      1400.0f, 0.022f, 0.08f, false);
+            if (!chunk[SFX_TAB])
+                synth(pcm[SFX_TAB], 0.18f,
+                      {Note(587.33f, 783.99f, 0.0f, 0.12f, 0.14f, 22.0f, 0.008f, 0.08f, 0.12f)},
+                      2400.0f, 0.030f, 0.12f, true);
         } else if (s16) {
             // Timbre PS5: macio, filtrado, sem beeps agudos
             if (!chunk[SFX_MOVE])
@@ -590,6 +678,24 @@ struct Audio {
         }
     }
 
+    void loadBgm() {
+        if (!ok) return;
+        Mix_HaltMusic();
+        Mix_HaltChannel(0);
+        if (music) { Mix_FreeMusic(music); music = nullptr; }
+        if (ambient) { Mix_FreeChunk(ambient); ambient = nullptr; }
+        ambientPcm.clear();
+        std::string bgm = findSfx((std::string(themeDir()) + "bgm.ogg").c_str());
+        if (bgm.empty()) bgm = findSfx("bgm.ogg");
+        if (!bgm.empty()) music = Mix_LoadMUS(bgm.c_str());
+        if (!music && s16) {
+            synthAmbient();
+            ambient = Mix_QuickLoad_RAW((Uint8*)ambientPcm.data(), (Uint32)(ambientPcm.size() * sizeof(Sint16)));
+        }
+        applyVolumes();
+        setMusic(musicOn);
+    }
+
     void init() {
         if (Mix_OpenAudio(48000, AUDIO_S16SYS, 2, 1024) != 0) return;
         ok = true;
@@ -599,25 +705,27 @@ struct Audio {
         Mix_ReserveChannels(1);
         s16 = fmt == AUDIO_S16SYS;
         loadSfx();
-        std::string bgm = findSfx("bgm.ogg");
-        if (!bgm.empty()) music = Mix_LoadMUS(bgm.c_str());
-        if (!music && s16) {
-            synthAmbient();
-            ambient = Mix_QuickLoad_RAW((Uint8*)ambientPcm.data(), (Uint32)(ambientPcm.size() * sizeof(Sint16)));
-        }
-        setVolumePct(volumePct);
-        setMusic(musicOn);
+        loadBgm();
     }
 
-    void setVolumePct(int pct) {
-        volumePct = std::max(0, std::min(100, pct));
+    void applyVolumes() {
         if (!ok) return;
-        int musVol = (MIX_MAX_VOLUME * volumePct) / 300;
-        int ambVol = (MIX_MAX_VOLUME * volumePct) / 200;
+        int musVol = (MIX_MAX_VOLUME * volumePct * musicVolPct) / 30000;
+        int ambVol = (MIX_MAX_VOLUME * volumePct * musicVolPct) / 20000;
         int sfxVol = (MIX_MAX_VOLUME * volumePct) / 100;
         Mix_VolumeMusic(musVol);
         Mix_Volume(0, ambVol);
         for (int ch = 1; ch < 8; ch++) Mix_Volume(ch, sfxVol);
+    }
+
+    void setVolumePct(int pct) {
+        volumePct = std::max(0, std::min(100, pct));
+        applyVolumes();
+    }
+
+    void setMusicVolPct(int pct) {
+        musicVolPct = std::max(0, std::min(100, pct));
+        applyVolumes();
     }
 
     void setMusic(bool on) {
@@ -627,10 +735,10 @@ struct Audio {
             Mix_HaltMusic();
             Mix_HaltChannel(0);
         } else if (music) {
-            Mix_VolumeMusic((MIX_MAX_VOLUME * volumePct) / 300);
+            applyVolumes();
             Mix_FadeInMusic(music, -1, 1500);
         } else if (ambient) {
-            Mix_Volume(0, (MIX_MAX_VOLUME * volumePct) / 200);
+            applyVolumes();
             Mix_FadeInChannel(0, ambient, -1, 1500);
         }
     }
@@ -976,20 +1084,21 @@ static void addRecent(const std::string& key) {
 static void saveConfig() {
     FILE* f = fopen(BASE_DIR "/config.txt", "w");
     if (!f) return;
-    fprintf(f, "%d %d %d %d %d\n", gAudio.sfxOn ? 1 : 0, gAudio.musicOn ? 1 : 0, gTheme, gColor, gAudio.volumePct);
+    fprintf(f, "%d %d %d %d %d %d\n", gAudio.sfxOn ? 1 : 0, gAudio.musicOn ? 1 : 0, gTheme, gColor, gAudio.volumePct, gAudio.musicVolPct);
     fclose(f);
 }
 static void loadConfig() {
     FILE* f = fopen(BASE_DIR "/config.txt", "r");
     if (!f) return;
-    int a = 1, b = 1, t = 0, c = 0, v = 100;
-    int got = fscanf(f, "%d %d %d %d %d", &a, &b, &t, &c, &v);
+    int a = 1, b = 1, t = 0, c = 0, v = 100, mv = 100;
+    int got = fscanf(f, "%d %d %d %d %d %d", &a, &b, &t, &c, &v, &mv);
     if (got >= 2) {
         gColor = c >= 0 && c < 3 ? c : 0;
         gAudio.sfxOn = a;
         gAudio.musicOn = b;
-        gTheme = t == 1;
+        gTheme = (t >= 0 && t <= 2) ? t : 0;
         if (got >= 5) gAudio.volumePct = std::max(0, std::min(100, v));
+        if (got >= 6) gAudio.musicVolPct = std::max(0, std::min(100, mv));
     }
     fclose(f);
 }
@@ -1000,12 +1109,15 @@ static void buildFull(int tab) {
         for (auto& k : gRecent)
             for (size_t i = 0; i < gItems.size(); i++)
                 if (gItems[i].key == k && gItems[i].kind == K_GAME && !gItems[i].hidden) gView.push_back((int)i);
-        if (gTheme) {
+        if (gTheme == 1) {
             if (gView.empty())
                 for (size_t i = 0; i < gItems.size(); i++)
                     if (gItems[i].tab == 0 && !gItems[i].hidden) gView.push_back((int)i);
             for (size_t i = 0; i < gItems.size(); i++)
                 if (gItems[i].kind == K_FOLDER) gView.push_back((int)i);
+        } else if (gTheme == 2 && gView.empty()) {
+            for (size_t i = 0; i < gItems.size(); i++)
+                if (gItems[i].tab == 0 && !gItems[i].hidden) gView.push_back((int)i);
         }
         return;
     }
@@ -1348,11 +1460,13 @@ static void updateParticles(float dt) {
 }
 
 static void drawParticles(float alpha) {
-    if (gTheme) return;
+    if (gTheme == 1) return;
+    SDL_Color pc = gTheme == 2 ? rgba(130, 240, 200, 255) : rgba(255, 205, 120, 255);
+    float mul = gTheme == 2 ? 0.55f : 1.0f;
     for (const auto& p : gParticles) {
         float tw = 0.45f + 0.55f * std::sin(gTime * 1.4f + p.phase * 3);
-        int a = (int)(clampf(40 + 150 * tw, 0, 255) * alpha);
-        glow(p.x, p.y, p.size, p.size, rgba(255, 205, 120, a));
+        int a = (int)(clampf(40 + 150 * tw, 0, 255) * alpha * mul);
+        glow(p.x, p.y, p.size, p.size, rgba(pc.r, pc.g, pc.b, a));
     }
 }
 
@@ -1385,13 +1499,20 @@ static void drawRibbon(float baseY, float amp, float freq, float speed, float th
 }
 
 static void drawAtmosphere() {
-    if (gTheme) {
+    if (gTheme == 1) {
         const SDL_Color top[3] = {{20, 92, 168, 255}, {160, 34, 48, 255}, {104, 48, 160, 255}};
         const SDL_Color bot[3] = {{4, 24, 70, 255}, {56, 6, 18, 255}, {30, 10, 60, 255}};
         gradientQuad(0, 0, SCREEN_W, SCREEN_H, top[gColor], top[gColor], bot[gColor], bot[gColor]);
         drawRibbon(430, 60, 4.0f, 0.5f, 110, rgba(255, 255, 255, 34));
         drawRibbon(480, 46, 5.5f, -0.35f, 70, rgba(255, 255, 255, 28));
         drawRibbon(540, 36, 3.5f, 0.25f, 130, rgba(255, 255, 255, 20));
+        return;
+    }
+    if (gTheme == 2) {
+        gradientQuad(0, 0, SCREEN_W, SCREEN_H, rgba(14, 24, 28, 255), rgba(8, 16, 22, 255), rgba(5, 9, 13, 255), rgba(8, 20, 18, 255));
+        float breathe = 0.85f + 0.15f * std::sin(gTime * 0.7f);
+        glow(240, 180, 760, 460, rgba(24, 185, 130, (int)(52 * breathe)));
+        glow(1060, 560, 720, 440, rgba(20, 130, 175, (int)(44 * breathe)));
         return;
     }
     gradientQuad(0, 0, SCREEN_W, SCREEN_H, rgba(16, 16, 30, 255), rgba(8, 10, 22, 255), rgba(3, 4, 10, 255), rgba(6, 6, 14, 255));
@@ -1450,6 +1571,35 @@ static void iconPad(float x, float y, SDL_Color c) {
 static void iconPlus(float x, float y, float s, SDL_Color c) {
     line(x - s, y, x + s, y, 4, c);
     line(x, y - s, x, y + s, 4, c);
+}
+// simbolo estilizado de um par de Joy-Cons (esquerdo vazado c/ analogico superior, direito preenchido c/ analogico inferior)
+static void iconJoyConPair(float x, float y, SDL_Color fg, SDL_Color bg) {
+    const float w = 18.0f, h = 42.0f, gap = 5.0f;
+    float lx = x - gap * 0.5f - w;
+    float rx = x + gap * 0.5f;
+    float ty = y - h * 0.5f;
+    // Joy-Con esquerdo: contorno vazado + analogico superior
+    strokeRounded({lx, ty, w, h}, 7.0f, 3.2f, fg);
+    fillCircle(lx + w * 0.5f, ty + 13.5f, 3.6f, fg);
+    // Joy-Con direito: preenchido + analogico inferior
+    fillRounded({rx, ty, w, h}, 7.0f, fg);
+    fillCircle(rx + w * 0.5f, ty + h - 13.5f, 3.8f, bg);
+}
+static void iconLibraryGrid(float x, float y, SDL_Color c) {
+    for (int i = 0; i < 4; i++)
+        fillRounded({x - 8.5f + (i % 2) * 10.0f, y - 8.5f + (i / 2) * 10.0f, 7.0f, 7.0f}, 1.5f, c);
+}
+static void iconHomebrew(float x, float y, SDL_Color c) {
+    // 3 cartuchos / livros estilizados estilo barra moderna
+    strokeRounded({x - 10.5f, y - 9.0f, 5.2f, 18.0f}, 1.5f, 1.8f, c);
+    strokeRounded({x - 2.6f, y - 9.0f, 5.2f, 18.0f}, 1.5f, 1.8f, c);
+    line(x + 5.8f, y - 8.5f, x + 9.5f, y + 8.5f, 2.2f, c);
+}
+static void iconAlbumPic(float x, float y, SDL_Color c) {
+    strokeRounded({x - 10.5f, y - 8.5f, 21.0f, 17.0f}, 2.5f, 2.0f, c);
+    fillCircle(x - 4.5f, y - 3.0f, 2.0f, c);
+    line(x - 7.5f, y + 5.5f, x - 1.0f, y - 0.5f, 2.0f, c);
+    line(x - 1.0f, y - 0.5f, x + 7.5f, y + 5.5f, 2.0f, c);
 }
 
 static void drawAvatar(const Profile& p, float cx, float cy, float r, float alpha = 1.0f) {
@@ -2619,6 +2769,28 @@ static const std::string& discordSuperProps() {
     return cached;
 }
 
+static std::string sanitizeDiscordToken(std::string s) {
+    // remove aspas, espacos e quebras de linha
+    std::string out;
+    out.reserve(s.size());
+    for (char ch : s) {
+        if (ch == '"' || ch == '\'' || ch == '\r' || ch == '\n') continue;
+        out.push_back(ch);
+    }
+    while (!out.empty() && (out.front() == ' ' || out.front() == '\t')) out.erase(out.begin());
+    while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back();
+    // remove prefixo Bearer (case-insensitive)
+    if (out.size() > 7) {
+        std::string pfx = out.substr(0, 7);
+        for (char& c : pfx) if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+        if (pfx == "bearer ") {
+            out.erase(0, 7);
+            while (!out.empty() && (out.front() == ' ' || out.front() == '\t')) out.erase(out.begin());
+        }
+    }
+    return out;
+}
+
 static long discordHttp(const std::string& method, const std::string& url, const std::string& token,
                         const std::string& jsonBody, std::string& out, SDL_atomic_t* cancel,
                         const std::string& fingerprint = "") {
@@ -2626,18 +2798,26 @@ static long discordHttp(const std::string& method, const std::string& url, const
     CURL* c = curl_easy_init();
     if (!c) return 0;
     curl_slist* h = nullptr;
-    if (!token.empty()) h = curl_slist_append(h, ("Authorization: " + token).c_str());
-    if (!fingerprint.empty()) h = curl_slist_append(h, ("X-Fingerprint: " + fingerprint).c_str());
-    h = curl_slist_append(h, "Accept: */*");
-    h = curl_slist_append(h, "Accept-Language: pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7");
-    h = curl_slist_append(h, "Origin: https://discord.com");
-    h = curl_slist_append(h, "Referer: https://discord.com/login");
-    h = curl_slist_append(h, "X-Discord-Locale: pt-BR");
-    h = curl_slist_append(h, ("X-Super-Properties: " + discordSuperProps()).c_str());
-    h = curl_slist_append(h, "Sec-Fetch-Dest: empty");
-    h = curl_slist_append(h, "Sec-Fetch-Mode: cors");
-    h = curl_slist_append(h, "Sec-Fetch-Site: same-origin");
-    if (!jsonBody.empty()) h = curl_slist_append(h, "Content-Type: application/json");
+    std::string cleanTok = token.empty() ? "" : sanitizeDiscordToken(token);
+    if (!cleanTok.empty()) {
+        // Requisicoes autenticadas limpas: evita rejeicao 401/403 por fingerprint/build desatualizado
+        h = curl_slist_append(h, ("Authorization: " + cleanTok).c_str());
+        h = curl_slist_append(h, "Accept: application/json");
+        h = curl_slist_append(h, "Content-Type: application/json");
+    } else {
+        // Fluxo publico Remote Auth v2 (login por QR Code)
+        if (!fingerprint.empty()) h = curl_slist_append(h, ("X-Fingerprint: " + fingerprint).c_str());
+        h = curl_slist_append(h, "Accept: */*");
+        h = curl_slist_append(h, "Accept-Language: pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7");
+        h = curl_slist_append(h, "Origin: https://discord.com");
+        h = curl_slist_append(h, "Referer: https://discord.com/login");
+        h = curl_slist_append(h, "X-Discord-Locale: pt-BR");
+        h = curl_slist_append(h, ("X-Super-Properties: " + discordSuperProps()).c_str());
+        h = curl_slist_append(h, "Sec-Fetch-Dest: empty");
+        h = curl_slist_append(h, "Sec-Fetch-Mode: cors");
+        h = curl_slist_append(h, "Sec-Fetch-Site: same-origin");
+        if (!jsonBody.empty()) h = curl_slist_append(h, "Content-Type: application/json");
+    }
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, h);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, memWrite);
@@ -2810,7 +2990,7 @@ struct CurlWs {
 //  Discord: Remote Auth v2 (QR real) + cliente completo (DMs, servidores, chat)
 // ============================================================================
 struct DiscEntry {
-    std::string id, name, sub;
+    std::string id, name, sub, lastMsgId;
     bool isDm = false;
 };
 struct DiscMsg {
@@ -3098,8 +3278,14 @@ struct Discord {
                             }
                         }
                         if (label.empty()) label = "DM";
-                        outC.push_back({id->str, label, "DM", true});
+                        const JVal* lm = ch.get("last_message_id");
+                        std::string lmid = (lm && lm->str != "null") ? lm->str : "";
+                        outC.push_back({id->str, label, "DM", lmid, true});
                     }
+                    std::sort(outC.begin(), outC.end(), [](const DiscEntry& a, const DiscEntry& b) {
+                        if (a.lastMsgId.size() != b.lastMsgId.size()) return a.lastMsgId.size() > b.lastMsgId.size();
+                        return a.lastMsgId > b.lastMsgId;
+                    });
                 }
             }
         } else if (op == API_CHANNELS) {
@@ -3126,8 +3312,14 @@ struct Discord {
                             }
                         }
                         if (label.empty()) label = "DM";
-                        outC.push_back({id->str, label, "DM", true});
+                        const JVal* lm = ch.get("last_message_id");
+                        std::string lmid = (lm && lm->str != "null") ? lm->str : "";
+                        outC.push_back({id->str, label, "DM", lmid, true});
                     }
+                    std::sort(outC.begin(), outC.end(), [](const DiscEntry& a, const DiscEntry& b) {
+                        if (a.lastMsgId.size() != b.lastMsgId.size()) return a.lastMsgId.size() > b.lastMsgId.size();
+                        return a.lastMsgId > b.lastMsgId;
+                    });
                 } else err = "Falha ao carregar DMs";
             } else {
                 long code = discordHttp("GET", "https://discord.com/api/v9/guilds/" + tid + "/channels", tok, "", body, &d->apiCancel);
@@ -3240,7 +3432,7 @@ struct Discord {
         SDL_AtomicSet(&apiCancel, 0);
         std::string cfg = readTrimmedFile(BASE_DIR "/discord_cfg.txt");
         if (cfg == "0") richPresence = false;
-        token = readTrimmedFile(BASE_DIR "/discord_token.txt");
+        token = sanitizeDiscordToken(readTrimmedFile(BASE_DIR "/discord_token.txt"));
         if (!token.empty()) {
             status = "Conectando à sua conta...";
             if (curlReady) startApi(API_HOME);
@@ -3248,9 +3440,12 @@ struct Discord {
     }
 
     void setToken(const std::string& newTok) {
-        token = newTok;
-        while (!token.empty() && (token.back() == ' ' || token.back() == '\n' || token.back() == '\r')) token.pop_back();
-        if (token.empty()) { disconnect(); return; }
+        std::string clean = sanitizeDiscordToken(newTok);
+        if (clean.empty()) {
+            status = "Token vazio. Tente novamente com Y.";
+            return;
+        }
+        token = clean;
         stopAuth();
         writeTextFile(BASE_DIR "/discord_token.txt", token + "\n");
         connected = false;
@@ -3336,9 +3531,16 @@ struct Discord {
                     channels.swap(oc);
                     guildSel = 0;
                     chanSel = 0;
+                    chatScroll = 0;
                     activeGuildId = "@me";
                     status = "Conectado como " + user;
+                    if (!channels.empty()) {
+                        activeChanId = channels[0].id;
+                        activeChanName = channels[0].name;
+                        startApi(API_MESSAGES, activeChanId);
+                    }
                 } else {
+                    // Mantem discord_token.txt salvo em caso de erro de rede/HTTP; so apaga ao desconectar com '-'
                     connected = false;
                     status = err.empty() ? "Falha ao autenticar" : err;
                 }
@@ -3346,10 +3548,15 @@ struct Discord {
                 if (err.empty()) {
                     channels.swap(oc);
                     chanSel = 0;
+                    chatScroll = 0;
                     if (!channels.empty()) {
                         activeChanId = channels[0].id;
                         activeChanName = channels[0].name;
                         startApi(API_MESSAGES, activeChanId);
+                    } else {
+                        activeChanId.clear();
+                        activeChanName = "Sem canais";
+                        messages.clear();
                     }
                 } else status = err;
             } else if (op == API_MESSAGES || op == API_SEND) {
@@ -3385,7 +3592,7 @@ enum Focus { FOCUS_TOP, FOCUS_GAMES, FOCUS_BUTTONS, FOCUS_CARDS };
 enum Action {
     ACT_NONE, ACT_CLOSE, ACT_BACK_SET, ACT_PLAY, ACT_SFX, ACT_MUSIC, ACT_CLEAR_CACHE, ACT_PROFILES, ACT_EXIT, ACT_SLEEP, ACT_SHUTDOWN,
     ACT_COVER, ACT_BACKGROUND, ACT_SRC_SGDB, ACT_SRC_LOCAL, ACT_RESTORE_ART, ACT_MOVE_TAB, ACT_MOVE_FIRST, ACT_RENAME,
-    ACT_HIDE, ACT_UNHIDE_ALL, ACT_KEY, ACT_BRIGHTNESS, ACT_AUTOBRIGHT, ACT_VOLUME, ACT_VIBRATION, ACT_SLEEP_HH, ACT_SLEEP_TV,
+    ACT_HIDE, ACT_UNHIDE_ALL, ACT_KEY, ACT_BRIGHTNESS, ACT_AUTOBRIGHT, ACT_VOLUME, ACT_MUSIC_VOL, ACT_TV_RES, ACT_VIBRATION, ACT_SLEEP_HH, ACT_SLEEP_TV,
     ACT_SYS_THEME, ACT_CONTROLLERS, ACT_NET, ACT_AIRPLANE, ACT_WIFI_MANUAL, ACT_WIFI_APPLET, ACT_BT_TOGGLE, ACT_BT_PROBE,
     ACT_MII, ACT_NEWUSER, ACT_USER_DETAIL, ACT_USER_USE, ACT_USER_NICK, ACT_USER_ICON,
     ACT_POWER, ACT_REBOOT, ACT_REBOOT_ASK, ACT_PAYLOAD, ACT_PAYLOAD_ASK, ACT_SHUTDOWN_ASK,
@@ -3751,6 +3958,8 @@ static void openDisplaySettings(int sel = 0) {
     const char* hhPlans[6] = {"1 min", "3 min", "5 min", "10 min", "30 min", "Nunca"};
     const char* tvPlans[6] = {"1 hora", "2 horas", "3 horas", "6 horas", "12 horas", "Nunca"};
     int hhIdx = 2, tvIdx = 0;
+    const char* tvResNames[4] = {"Automático", "1080p", "720p", "480p"};
+    int tvResIdx = 0;
     ColorSetId sysTheme = ColorSetId_Dark;
     if (gSetSysOk) {
         float vv = 1.0f;
@@ -3761,17 +3970,24 @@ static void openDisplaySettings(int sel = 0) {
             hhIdx = std::max(0, std::min(5, (int)sl.handheld_sleep_plan));
             tvIdx = std::max(0, std::min(5, (int)sl.console_sleep_plan));
         }
+        SetSysTvSettings tvs;
+        std::memset(&tvs, 0, sizeof(tvs));
+        if (R_SUCCEEDED(setsysGetTvSettings(&tvs))) {
+            tvResIdx = std::max(0, std::min(3, (int)tvs.tv_resolution));
+        }
         setsysGetColorSetId(&sysTheme);
     }
 
     openFullMenu(SET_DISPLAY, "Tela e Som", {
-        "Use ← / → nas barras para ajustar brilho, volume e vibração."
+        "Use ← / → nas barras para ajustar brilho, volume, música e vibração."
     }, {
         {format("Brilho da tela: %d%%", brightPct), ACT_BRIGHTNESS, 0, brightPct},
         {autoB ? "Brilho automático: Ligado" : "Brilho automático: Desligado", ACT_AUTOBRIGHT},
         {format("Volume do launcher: %d%%", gAudio.volumePct), ACT_VOLUME, 0, gAudio.volumePct},
         {gAudio.sfxOn ? "Efeitos sonoros: Ligados" : "Efeitos sonoros: Desligados", ACT_SFX},
         {gAudio.musicOn ? "Música ambiente: Ligada" : "Música ambiente: Desligada", ACT_MUSIC},
+        {format("Volume da música: %d%%", gAudio.musicVolPct), ACT_MUSIC_VOL, 0, gAudio.musicVolPct},
+        {std::string("Resolução da TV (Modo Dock): ") + tvResNames[tvResIdx], ACT_TV_RES},
         {format("Vibração dos controles: %d%%", vibPct), ACT_VIBRATION, 0, vibPct},
         {std::string("Suspensão (Portátil): ") + hhPlans[hhIdx], ACT_SLEEP_HH},
         {std::string("Suspensão (TV): ") + tvPlans[tvIdx], ACT_SLEEP_TV},
@@ -3828,15 +4044,16 @@ static void openSysSettings(int sel = 0) {
 }
 
 static void openLauncherSettings(int sel = 0) {
+    const char* tNames[3] = {"PS5", "PS4", "Moderno"};
     std::vector<MenuItem> items = {
-        {gTheme ? "Tema do launcher: PS4" : "Tema do launcher: PS5", ACT_THEME},
+        {std::string("Tema do launcher: ") + tNames[gTheme % 3], ACT_THEME},
         {sgdbKey().empty() ? "Chave do SteamGridDB: não definida" : "Chave do SteamGridDB: definida", ACT_KEY},
         {"Mostrar itens ocultos", ACT_UNHIDE_ALL},
         {"Limpar cache de wallpapers", ACT_CLEAR_CACHE},
         {"Fechar o launcher", ACT_EXIT},
         {"Voltar", ACT_BACK_SET}
     };
-    if (gTheme) {
+    if (gTheme == 1) {
         const char* n[3] = {"Cor do fundo PS4: Azul", "Cor do fundo PS4: Vermelho", "Cor do fundo PS4: Roxo"};
         items.insert(items.begin() + 1, {n[gColor], ACT_COLOR});
     }
@@ -3861,7 +4078,8 @@ static void openOptions() {
 
 static bool keyboard(const char* guide, std::string& text, int maxLen) {
     SwkbdConfig kbd;
-    char out[256] = {0};
+    char out[512] = {0};
+    if (maxLen > (int)sizeof(out) - 1) maxLen = (int)sizeof(out) - 1;
     if (R_FAILED(swkbdCreate(&kbd, 0))) return false;
     swkbdConfigMakePresetDefault(&kbd);
     swkbdConfigSetGuideText(&kbd, guide);
@@ -4327,6 +4545,34 @@ static void runAction(Action a, int arg) {
             saveConfig();
             openDisplaySettings(sel);
             break;
+        case ACT_MUSIC_VOL: {
+            int v = gAudio.musicVolPct + (arg != 0 ? arg : 10);
+            if (arg == 0 && v > 100) v = 0;
+            gAudio.setMusicVolPct(v);
+            saveConfig();
+            openDisplaySettings(sel);
+            break;
+        }
+        case ACT_TV_RES: {
+            if (!gSetSysOk) { app.showToast("Serviço setsys indisponível"); openDisplaySettings(sel); break; }
+            SetSysTvSettings tvs;
+            std::memset(&tvs, 0, sizeof(tvs));
+            Result rc = setsysGetTvSettings(&tvs);
+            if (R_SUCCEEDED(rc)) {
+                int next = ((int)tvs.tv_resolution + 1) % 4;
+                const SetSysTvResolution mapRes[4] = {
+                    SetSysTvResolution_Auto, SetSysTvResolution_1080p,
+                    SetSysTvResolution_720p, SetSysTvResolution_480p
+                };
+                const char* names[4] = {"Automático", "1080p", "720p", "480p"};
+                tvs.tv_resolution = mapRes[next];
+                rc = setsysSetTvSettings(&tvs);
+                if (R_SUCCEEDED(rc)) app.showToast(std::string("Resolução da TV: ") + names[next]);
+            }
+            if (R_FAILED(rc)) app.showToast(format("Sem permissão p/ resolução TV (0x%X)", rc));
+            openDisplaySettings(sel);
+            break;
+        }
         case ACT_VOLUME: {
             int v = gAudio.volumePct + (arg != 0 ? arg : 10);
             if (arg == 0 && v > 100) v = 20;
@@ -4470,12 +4716,14 @@ static void runAction(Action a, int arg) {
             openLauncherSettings(sel);
             break;
         case ACT_THEME:
-            gTheme = !gTheme;
+            gTheme = (gTheme + 1) % 3;
             saveConfig();
             gAudio.loadSfx();
+            gAudio.loadBgm();
             app.grid = false;
             app.topSel = 0;
-            setTab(gRecent.empty() && !gTheme ? 0 : -1);
+            app.focus = FOCUS_GAMES;
+            setTab(gRecent.empty() && gTheme == 0 ? 0 : -1);
             app.fade = 1.0f;
             app.enter = 0;
             break;
@@ -4816,7 +5064,7 @@ static void handleInput(u64 k) {
         if (!gDiscord.connected) {
             if (k & HidNpadButton_Y) {
                 std::string tok = gDiscord.token;
-                if (keyboard("Token do Discord (deixe vazio para cancelar)", tok, 160)) {
+                if (keyboard("Token do Discord (deixe vazio para cancelar)", tok, 256)) {
                     gDiscord.setToken(tok);
                     gAudio.play(SFX_SELECT);
                 }
@@ -4826,9 +5074,9 @@ static void handleInput(u64 k) {
             }
             return;
         }
-        // Navegacao do cliente Discord completo (3 colunas)
-        if (k & HidNpadButton_L) { if (gDiscord.col > 0) { gDiscord.col--; gAudio.play(SFX_MOVE); } return; }
-        if (k & HidNpadButton_R) { if (gDiscord.col < 2) { gDiscord.col++; gAudio.play(SFX_MOVE); } return; }
+        // Navegacao do cliente Discord completo (3 colunas: L/R ou D-Pad Esquerda/Direita)
+        if ((k & HidNpadButton_L) || left) { if (gDiscord.col > 0) { gDiscord.col--; gAudio.play(SFX_MOVE); } return; }
+        if ((k & HidNpadButton_R) || right) { if (gDiscord.col < 2) { gDiscord.col++; gAudio.play(SFX_MOVE); } return; }
         if (k & HidNpadButton_X) {
             gDiscord.richPresence = !gDiscord.richPresence;
             gDiscord.saveCfg();
@@ -4854,6 +5102,9 @@ static void handleInput(u64 k) {
             if (dn && gDiscord.guildSel < ng - 1) { gDiscord.guildSel++; gAudio.play(SFX_MOVE); }
             if (a && ng > 0 && !gDiscord.clientBusy) {
                 gDiscord.activeGuildId = gDiscord.guilds[gDiscord.guildSel].id;
+                gDiscord.chanSel = 0;
+                gDiscord.chatScroll = 0;
+                gDiscord.messages.clear();
                 gDiscord.startApi(Discord::API_CHANNELS, gDiscord.activeGuildId);
                 gDiscord.col = 1;
                 gAudio.play(SFX_SELECT);
@@ -4889,8 +5140,9 @@ static void handleInput(u64 k) {
         if (up && app.menu.sel > 0) { app.menu.sel--; gAudio.play(SFX_MOVE); }
         if (dn && app.menu.sel < n - 1) { app.menu.sel++; gAudio.play(SFX_MOVE); }
         if ((left || right) && n && app.menu.items[app.menu.sel].slider >= 0) {
-            int delta = right ? 5 : -5;
             MenuItem m = app.menu.items[app.menu.sel];
+            int step = (m.action == ACT_MUSIC_VOL) ? 10 : 5;
+            int delta = right ? step : -step;
             gAudio.play(SFX_MOVE);
             runAction(m.action, delta);
             return;
@@ -4952,7 +5204,7 @@ static void handleInput(u64 k) {
                 app.activeProfile = app.profileSel - 1;
                 app.screen = SCR_HOME;
                 app.fade = 1.0f;
-                setTab(gRecent.empty() && !gTheme ? 0 : -1);
+                setTab(gRecent.empty() && gTheme == 0 ? 0 : -1);
             }
         }
         return;
@@ -4966,8 +5218,8 @@ static void handleInput(u64 k) {
         gAudio.play(SFX_SELECT);
         return;
     }
-    if (!gTheme && (k & HidNpadButton_L) && app.tab > -1) { setTab(app.tab - 1); gAudio.play(SFX_TAB); return; }
-    if (!gTheme && (k & HidNpadButton_R) && app.tab < 2) { setTab(app.tab + 1); gAudio.play(SFX_TAB); return; }
+    if (gTheme == 0 && (k & HidNpadButton_L) && app.tab > -1) { setTab(app.tab - 1); gAudio.play(SFX_TAB); return; }
+    if (gTheme == 0 && (k & HidNpadButton_R) && app.tab < 2) { setTab(app.tab + 1); gAudio.play(SFX_TAB); return; }
     if (k & HidNpadButton_Y) {
         setGrid(!app.grid);
         gAudio.play(SFX_TAB);
@@ -4985,7 +5237,7 @@ static void handleInput(u64 k) {
         return;
     }
     if (b) {
-        if (gTheme && app.tab >= 0) { gAudio.play(SFX_BACK); setTab(-1); }
+        if (gTheme == 1 && app.tab >= 0) { gAudio.play(SFX_BACK); setTab(-1); }
         else app.focus = FOCUS_GAMES;
         return;
     }
@@ -4995,7 +5247,7 @@ static void handleInput(u64 k) {
         return;
     }
 
-    if (gTheme && app.focus == FOCUS_TOP) {
+    if (gTheme == 1 && app.focus == FOCUS_TOP) {
         if (left && app.topSel > 0) { app.topSel--; gAudio.play(SFX_MOVE); }
         if (right && app.topSel < 6) { app.topSel++; gAudio.play(SFX_MOVE); }
         if (dn) { app.focus = FOCUS_GAMES; gAudio.play(SFX_MOVE); }
@@ -5010,6 +5262,53 @@ static void handleInput(u64 k) {
                 case 5: openSettings(); break;
                 default: openPowerMenu(); break;
             }
+        }
+        return;
+    }
+    if (gTheme == 2) {
+        switch (app.focus) {
+            case FOCUS_TOP:
+                if (left && app.topSel > 0) { app.topSel--; gAudio.play(SFX_MOVE); }
+                if (right && app.topSel < 4) { app.topSel++; gAudio.play(SFX_MOVE); }
+                if (dn) { app.focus = FOCUS_GAMES; gAudio.play(SFX_MOVE); }
+                if (a) {
+                    gAudio.play(SFX_SELECT);
+                    switch (app.topSel) {
+                        case 0: setTab(0); setGrid(true); break;
+                        case 1: setTab(2); setGrid(true); break;
+                        case 2: openAlbum(); if (app.albumPos == 0) showAlbum(0); break;
+                        case 3: searchGame(); break;
+                        default: openSettings(); break;
+                    }
+                }
+                break;
+            case FOCUS_GAMES:
+                if (left) selectGame(app.game - 1);
+                if (right) selectGame(app.game + 1);
+                if (up) { app.focus = FOCUS_TOP; gAudio.play(SFX_MOVE); }
+                if (dn) { app.focus = FOCUS_CARDS; gAudio.play(SFX_MOVE); }
+                if (a) launchGame();
+                break;
+            default: // FOCUS_CARDS (4 blocos de atalho na base)
+                if (left && app.cardSel > 0) { app.cardSel--; gAudio.play(SFX_MOVE); }
+                if (right && app.cardSel < 3) { app.cardSel++; gAudio.play(SFX_MOVE); }
+                if (up) { app.focus = FOCUS_GAMES; gAudio.play(SFX_MOVE); }
+                if (a) {
+                    gAudio.play(SFX_SELECT);
+                    switch (app.cardSel) {
+                        case 0: setTab(0); setGrid(true); break;
+                        case 1: openLauncherSettings(); break;
+                        case 2: setTab(2); setGrid(true); break;
+                        default:
+                            openMenu("Controles & Discord", {}, {
+                                {"Gerenciar Controles", ACT_CONTROLLERS},
+                                {"Abrir Discord", ACT_DISCORD},
+                                {"Voltar", ACT_CLOSE}
+                            });
+                            break;
+                    }
+                }
+                break;
         }
         return;
     }
@@ -5029,7 +5328,7 @@ static void handleInput(u64 k) {
             if (left) selectGame(app.game - 1);
             if (right) selectGame(app.game + 1);
             if (up) { app.focus = FOCUS_TOP; gAudio.play(SFX_MOVE); }
-            if (dn && current() && current()->kind != K_LIBRARY && !gTheme) { app.focus = FOCUS_BUTTONS; app.buttonSel = 0; gAudio.play(SFX_MOVE); }
+            if (dn && current() && current()->kind != K_LIBRARY && gTheme == 0) { app.focus = FOCUS_BUTTONS; app.buttonSel = 0; gAudio.play(SFX_MOVE); }
             if (a) launchGame();
             break;
         case FOCUS_BUTTONS:
@@ -5077,7 +5376,7 @@ static void update(float dt) {
     app.cardsAnim = approachf(app.cardsAnim, app.focus == FOCUS_CARDS ? 1.0f : 0.0f, 12, dt);
     app.parallax = approachf(app.parallax, 0, 4, dt);
     app.enter = approachf(app.enter, 1, 7, dt);
-    if (app.menu.open && app.menu.full && !gTheme) {
+    if (app.menu.open && app.menu.full && gTheme != 1) {
         const int visible = 6;
         int first = std::max(0, app.menu.sel - (visible - 2));
         if (first + visible > (int)app.menu.items.size())
@@ -5125,7 +5424,7 @@ static void update(float dt) {
     pollJob();
     gDiscord.poll(app.discordOpen);
     gLogos.poll();
-    if (app.screen == SCR_HOME && !gTheme && !app.grid && current()) {
+    if (app.screen == SCR_HOME && gTheme == 0 && !app.grid && current()) {
         // carrega o logo atual e depois os vizinhos, um de cada vez
         const int order[3] = {app.game, app.game + 1, app.game - 1};
         for (int i : order) {
@@ -5143,7 +5442,7 @@ static void update(float dt) {
     if (g) {
         app.selTime += dt;
         // espera a selecao estabilizar antes de buscar
-        if (app.screen == SCR_HOME && !gTheme && app.selTime > 0.35f) gWalls.request(g->id);
+        if (app.screen == SCR_HOME && gTheme != 1 && app.selTime > 0.35f) gWalls.request(g->id);
         want = gWalls.get(g->id);
         // mantem o fundo anterior enquanto o novo carrega (evita o "pisca")
         if (!want) want = (app.bgCur && app.selTime < 0.5f && !gWalls.failedAt.count(g->id)) ? app.bgCur : g->blur;
@@ -5288,10 +5587,16 @@ static void drawBgLayer(SDL_Texture* t, float alpha, float offset) {
 }
 
 static void renderBackground() {
-    if (gTheme) { drawAtmosphere(); return; }
+    if (gTheme == 1) { drawAtmosphere(); return; }
     if (!app.bgCur || app.bgT < 1) drawAtmosphere();
     if (app.bgT < 1) drawBgLayer(app.bgPrev, 1.0f, app.parallax * 0.3f);
     drawBgLayer(app.bgCur, app.bgT, app.parallax);
+    if (gTheme == 2) {
+        // Vinheta suave apenas no topo e na base para manter o centro da arte bem visivel
+        gradientQuad(0, 0, SCREEN_W, 130, rgba(4, 8, 12, 185), rgba(4, 8, 12, 185), rgba(4, 8, 12, 0), rgba(4, 8, 12, 0));
+        gradientQuad(0, 420, SCREEN_W, 300, rgba(4, 8, 12, 0), rgba(4, 8, 12, 0), rgba(4, 8, 12, 232), rgba(4, 8, 12, 232));
+        return;
+    }
     if (gVignette) {
         SDL_RenderCopy(gRen, gVignette, nullptr, nullptr);
     } else {
@@ -5496,7 +5801,7 @@ static void renderDetails() {
 static void shade(int a);
 
 static void renderGrid() {
-    if (!gTheme) {
+    if (gTheme != 1) {
         gradientQuad(0, 0, SCREEN_W, SCREEN_H, rgba(12, 14, 24, 255), rgba(8, 10, 18, 255), rgba(4, 5, 11, 255), rgba(8, 9, 16, 255));
     } else {
         shade(60);
@@ -5508,11 +5813,11 @@ static void renderGrid() {
     for (int i = first; i < n && i < first + 18; i++) {
         if (i == app.game) continue;
         SDL_FRect r = {x0 + (i - first) % 6 * step, y0 + (i - first) / 6 * step, 150, 150};
-        drawCard(gItems[gView[i]], r, gTheme ? 4 : 18, app.enter);
+        drawCard(gItems[gView[i]], r, gTheme == 1 ? 4 : 18, app.enter);
     }
     SDL_FRect h = {x0 + app.hx * step - 6, y0 + app.hy * step - 6, 162, 162};
-    glowBorder(h, gTheme ? 6 : 22, 1.0f);
-    drawCard(*current(), h, gTheme ? 6 : 22, 1.0f);
+    glowBorder(h, gTheme == 1 ? 6 : 22, 1.0f);
+    drawCard(*current(), h, gTheme == 1 ? 6 : 22, 1.0f);
     drawText(ellipsize(current()->name, 26, true, 900), SCREEN_W / 2, 620, 26, WHITE, 1, true);
     drawHints({{GLYPH_A, "Abrir"}, {GLYPH_X, "Opções"}, {GLYPH_ZL, "Discord"}, {GLYPH_Y, "Voltar"}});
 }
@@ -5580,13 +5885,212 @@ static void renderClassic() {
     drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_ZL, "Discord"}, {GLYPH_Y, "Grade"}});
 }
 
+// Tempo total acumulado de todos os jogos instalados (em cache)
+static std::string totalPlayTimeStr() {
+    static u32 lastGen = 0xFFFFFFFFU;
+    static size_t lastCount = 0;
+    static std::string cached = "0 h jogadas";
+    if (!gPdmOk) return "Nintendo Switch";
+    if (lastGen == gPlayTimeGen && lastCount == gItems.size()) return cached;
+    lastGen = gPlayTimeGen;
+    lastCount = gItems.size();
+    u64 totalMin = 0;
+    for (const Item& it : gItems) {
+        if (it.kind != K_GAME || it.id == 0) continue;
+        PdmPlayStatistics st;
+        if (R_SUCCEEDED(pdmqryQueryPlayStatisticsByApplicationId(it.id, false, &st)))
+            totalMin += st.playtime / 60000000000ULL;
+    }
+    if (totalMin >= 60) cached = format("%" PRIu64 " h jogadas", (uint64_t)(totalMin / 60));
+    else if (totalMin > 0) cached = format("%" PRIu64 " min jogados", (uint64_t)totalMin);
+    else cached = "Sem horas registradas";
+    return cached;
+}
+
+static std::vector<std::string> wrapTextLines(const std::string& text, int size, bool bold, int maxW) {
+    std::vector<std::string> lines;
+    std::string cur;
+    size_t i = 0, n = text.size();
+    auto pushWord = [&](const std::string& word) {
+        if (word.empty()) return;
+        std::string cand = cur.empty() ? word : (cur + " " + word);
+        if (textWidth(cand, size, bold) <= maxW) {
+            cur = cand;
+            return;
+        }
+        if (!cur.empty()) { lines.push_back(cur); cur.clear(); }
+        if (textWidth(word, size, bold) <= maxW) {
+            cur = word;
+            return;
+        }
+        // palavra maior que a largura maxima: quebra respeitando UTF-8
+        std::string chunk;
+        for (size_t k = 0; k < word.size();) {
+            size_t clen = 1;
+            unsigned char ch = (unsigned char)word[k];
+            if ((ch & 0xE0) == 0xC0) clen = 2;
+            else if ((ch & 0xF0) == 0xE0) clen = 3;
+            else if ((ch & 0xF8) == 0xF0) clen = 4;
+            if (k + clen > word.size()) clen = word.size() - k;
+            std::string next = chunk + word.substr(k, clen);
+            if (!chunk.empty() && textWidth(next, size, bold) > maxW) {
+                lines.push_back(chunk);
+                chunk = word.substr(k, clen);
+            } else {
+                chunk = next;
+            }
+            k += clen;
+        }
+        if (!chunk.empty()) cur = chunk;
+    };
+    while (i < n) {
+        if (text[i] == '\n') {
+            lines.push_back(cur);
+            cur.clear();
+            i++;
+            continue;
+        }
+        while (i < n && text[i] == ' ') i++;
+        if (i >= n || text[i] == '\n') continue;
+        size_t j = i;
+        while (j < n && text[j] != ' ' && text[j] != '\n') j++;
+        pushWord(text.substr(i, j - i));
+        i = j;
+    }
+    if (!cur.empty() || lines.empty()) lines.push_back(cur);
+    return lines;
+}
+
+static void renderModernTop() {
+    // Topo esquerdo: avatar circular + nome + badge NSW + horas totais
+    drawAvatar(gProfiles[app.activeProfile], 72, 46, 21);
+    std::string pname = ellipsize(gProfiles[app.activeProfile].name, 19, true, 185);
+    drawText(pname, 106, 24, 19, WHITE, 0, true, false);
+    float nw = textWidth(pname, 19, true);
+    fillRounded({114 + nw, 27, 46, 18}, 4, rgba(242, 246, 250, 238));
+    drawText("NSW", 137 + nw, 27, 13, rgba(16, 24, 30, 255), 1, true, false);
+    drawText(totalPlayTimeStr(), 106, 48, 15, rgba(215, 226, 232, 225), 0, false, false);
+
+    // Centro superior: 5 icones circulares translucidos (42x42px)
+    const char* labels[5] = {"Biblioteca", "Homebrews", "Álbum", "Buscar", "Configurações"};
+    const float gap = 60.0f;
+    const float startX = SCREEN_W * 0.5f - gap * 2.0f;
+    const float cy = 46.0f;
+    for (int i = 0; i < 5; i++) {
+        float cx = startX + i * gap;
+        bool f = (app.focus == FOCUS_TOP && app.topSel == i);
+        fillCircle(cx, cy, 21.0f, f ? rgba(255, 255, 255, 240) : rgba(20, 26, 34, 148));
+        strokeCircle(cx, cy, 21.0f, f ? 2.2f : 1.0f, f ? rgba(16, 230, 175, 255) : rgba(255, 255, 255, 58));
+        SDL_Color ic = f ? rgba(14, 22, 28, 255) : WHITE;
+        if (i == 0) iconLibraryGrid(cx, cy, ic);
+        else if (i == 1) iconHomebrew(cx, cy, ic);
+        else if (i == 2) iconAlbumPic(cx, cy, ic);
+        else if (i == 3) iconSearch(cx, cy, ic);
+        else iconGear(cx, cy, ic);
+        if (f) drawText(labels[i], cx, cy + 28.0f, 14, rgba(232, 246, 240, 245), 1, true, false);
+    }
+
+    // Topo direito: Discord, Wi-Fi, Bateria % e Relogio
+    iconDiscord(1018, 46, gDiscord.connected ? rgba(114, 137, 255, 255) : rgba(220, 228, 236, 170));
+    iconWifi(1062, 46, rgba(232, 240, 246, 235));
+    if (gPsmOk) drawText(format("%u%%", cachedBatteryPct()), 1140, 35, 19, WHITE, 2, false, false);
+    drawText(clockText(), SCREEN_W - 44, 32, 23, WHITE, 2, true, false);
+}
+
+static void renderModern() {
+    float pulse = 0.5f + 0.5f * std::sin(gTime * 3.4f);
+    SDL_Color accent = rgba((int)lerpf(18, 0, pulse), (int)lerpf(210, 238, pulse), (int)lerpf(128, 198, pulse), 255);
+
+    // Fileira principal de jogos (card selecionado 176x176 a esquerda + cards 116x116 a direita)
+    const float selX = 56.0f, selY = 376.0f, selSz = 176.0f;
+    const float smSz = 116.0f, smY = selY + selSz - smSz, gap = 14.0f;
+    int n = (int)gView.size();
+    bool gamesFocus = (app.focus == FOCUS_GAMES);
+
+    // Desenha os proximos cards a direita
+    float rx = selX + selSz + 18.0f;
+    for (int offset = 1; app.game + offset < n && rx < SCREEN_W - 20.0f; offset++) {
+        SDL_FRect r = {rx, smY, smSz, smSz};
+        fillRounded({r.x - 1, r.y - 1, r.w + 2, r.h + 2}, 10.0f, rgba(255, 255, 255, 28));
+        drawCard(gItems[gView[app.game + offset]], r, 9.0f, app.enter);
+        rx += smSz + gap;
+    }
+
+    // Card selecionado grande (176x176, cantos 10px) com borda luminosa pulsante verde-esmeralda/ciano
+    if (n > 0) {
+        const Item& g = *current();
+        SDL_FRect sr = {selX, selY, selSz, selSz};
+        if (gamesFocus) {
+            glow(sr.x + sr.w * 0.5f, sr.y + sr.h * 0.5f, sr.w * 1.45f, sr.h * 1.45f, withAlpha(accent, 0.24f + 0.14f * pulse));
+            strokeRounded({sr.x - 4, sr.y - 4, sr.w + 8, sr.h + 8}, 13.0f, 3.2f, accent);
+        } else {
+            strokeRounded({sr.x - 2, sr.y - 2, sr.w + 4, sr.h + 4}, 12.0f, 1.5f, rgba(255, 255, 255, 110));
+        }
+        drawCard(g, sr, 10.0f, 1.0f);
+        // Barra inferior com nome completo do jogo dentro do card selecionado
+        std::vector<std::string> nmLines = wrapTextLines(g.name, 16, true, (int)selSz - 18);
+        if (nmLines.size() > 2) {
+            nmLines.resize(2);
+            nmLines[1] = ellipsize(nmLines[1], 16, true, (int)selSz - 22);
+        }
+        float barH = nmLines.size() > 1 ? 48.0f : 34.0f;
+        fillRounded({sr.x, sr.y + sr.h - barH, sr.w, barH}, 8.0f, rgba(10, 14, 18, 224));
+        float ty = sr.y + sr.h - barH + 8.0f;
+        for (const auto& ln : nmLines) {
+            drawText(ln, sr.x + 10.0f, ty, 16, WHITE, 0, true, false);
+            ty += 19.0f;
+        }
+    }
+
+    // 4 blocos de atalho na base (280x110px, 100% Nintendo Switch)
+    const char* tileTitles[4] = {
+        "Biblioteca de Jogos",
+        "Personalizar Tema",
+        "Atalhos & Homebrews",
+        "Controles & Discord"
+    };
+    const char* tileSubs[4] = {
+        "Todos os títulos instalados",
+        "Aparência e papel de parede",
+        "Aplicativos e utilitários",
+        "Joy-Cons e chat integrado"
+    };
+    const SDL_Color tileCols[4] = {
+        rgba(18, 52, 68, 208),
+        rgba(20, 62, 56, 208),
+        rgba(26, 42, 68, 208),
+        rgba(18, 26, 36, 222)
+    };
+    const float tw = 280.0f, th = 110.0f, tGap = 16.0f;
+    const float totalW = 4.0f * tw + 3.0f * tGap;
+    const float tx0 = (SCREEN_W - totalW) * 0.5f;
+    const float ty0 = 580.0f;
+    for (int i = 0; i < 4; i++) {
+        bool f = (app.focus == FOCUS_CARDS && app.cardSel == i);
+        SDL_FRect tr = {tx0 + i * (tw + tGap), ty0 - (f ? 3.0f : 0.0f), tw, th};
+        if (f) strokeRounded({tr.x - 3, tr.y - 3, tr.w + 6, tr.h + 6}, 13.0f, 3.0f, accent);
+        fillRounded(tr, 10.0f, tileCols[i]);
+        strokeRounded(tr, 10.0f, 1.0f, rgba(255, 255, 255, f ? 110 : 42));
+        // icone sutil no canto superior direito do bloco
+        float ix = tr.x + tr.w - 30.0f, iy = tr.y + 30.0f;
+        SDL_Color ic = rgba(235, 248, 245, f ? 255 : 210);
+        if (i == 0) iconLibraryGrid(ix, iy, ic);
+        else if (i == 1) iconCube(ix, iy, ic);
+        else if (i == 2) iconHomebrew(ix, iy, ic);
+        else iconDiscord(ix, iy, gDiscord.connected ? rgba(114, 137, 255, 255) : ic);
+        drawText(tileTitles[i], tr.x + 16.0f, tr.y + 52.0f, 19, WHITE, 0, true, false);
+        drawText(tileSubs[i], tr.x + 16.0f, tr.y + 79.0f, 14, rgba(205, 220, 228, 210), 0, false, false);
+    }
+}
+
 static void renderHome() {
-    if (!app.grid || gTheme) {
+    if (!app.grid || gTheme == 1) {
         renderBackground();
         drawParticles(0.25f);
     }
     if (!app.grid) {
-        if (gTheme) renderTopPS4();
+        if (gTheme == 1) renderTopPS4();
+        else if (gTheme == 2) renderModernTop();
         else renderTopBar();
     }
     if (!current()) {
@@ -5594,8 +6098,10 @@ static void renderHome() {
         drawText("Use as opções de um item para movê-lo para cá", SCREEN_W / 2, 370, 20, rgba(200, 206, 226, 230), 1);
     } else if (app.grid) {
         renderGrid();
-    } else if (gTheme) {
+    } else if (gTheme == 1) {
         renderClassic();
+    } else if (gTheme == 2) {
+        renderModern();
     } else {
         renderCarousel();
         renderDetails();
@@ -5654,7 +6160,7 @@ static void renderOverlays() {
         drawText(gJob.apply ? "Salvando imagem..." : "Buscando no SteamGridDB...", SCREEN_W / 2, 400, 22, WHITE, 1);
         drawHints({{GLYPH_B, "Cancelar"}});
     }
-    if (app.menu.open && app.menu.full && gTheme) {
+    if (app.menu.open && app.menu.full && gTheme == 1) {
         drawAtmosphere();
         const Menu& m = app.menu;
         iconGear(108, 66, WHITE);
@@ -5739,8 +6245,8 @@ static void renderOverlays() {
         auto drawSettingIcon = [&](Action act, float ix, float iy, SDL_Color c) {
             switch (act) {
                 case ACT_SFX: case ACT_VOLUME: iconSpeaker(ix, iy, c, !gAudio.sfxOn && act == ACT_SFX); break;
-                case ACT_MUSIC: iconMusicNote(ix, iy, c); break;
-                case ACT_THEME: case ACT_COLOR: case ACT_SYS_THEME: case ACT_SET_LAUNCHER: iconCube(ix, iy, c); break;
+                case ACT_MUSIC: case ACT_MUSIC_VOL: iconMusicNote(ix, iy, c); break;
+                case ACT_THEME: case ACT_COLOR: case ACT_SYS_THEME: case ACT_SET_LAUNCHER: case ACT_TV_RES: iconCube(ix, iy, c); break;
                 case ACT_BRIGHTNESS: case ACT_AUTOBRIGHT: case ACT_SET_DISPLAY: iconSun(ix, iy, c); break;
                 case ACT_CONTROLLERS: case ACT_VIBRATION: iconSmallPad(ix, iy, c); break;
                 case ACT_NET: case ACT_SET_NET: case ACT_AIRPLANE: case ACT_WIFI_MANUAL: case ACT_WIFI_APPLET: iconWifi(ix, iy, c); break;
@@ -5938,16 +6444,18 @@ static void renderOverlays() {
             drawText("Opcional: pressione Y para entrar com token.", rx, card.y + 404, 16, rgba(168, 178, 205, 220), 0, false, false);
             drawHints({{GLYPH_A, "Novo QR"}, {GLYPH_Y, "Inserir token"}, {GLYPH_B, "Fechar"}});
         } else {
-            // Cliente Discord completo dentro do Switch (3 colunas estilo app)
+            // Cliente Discord completo dentro do Switch (3 colunas com destaque claro e word-wrap)
             SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_NONE);
             SDL_SetRenderDrawColor(gRen, 30, 31, 34, 255);
             SDL_RenderFillRect(gRen, nullptr);
             SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_BLEND);
 
+            const SDL_Color colAccent = rgba(88, 101, 242, 255);
             // Coluna 0: Servidores / DMs
-            fillRounded({0, 0, 246, SCREEN_H}, 0.5f, rgba(30, 31, 34, 255));
-            iconDiscord(32, 34, rgba(88, 101, 242, 255));
-            drawText(ellipsize(gDiscord.username, 20, true, 180), 56, 22, 20, WHITE, 0, true, false);
+            fillRounded({0, 0, 246, SCREEN_H}, 0.5f, gDiscord.col == 0 ? rgba(36, 38, 44, 255) : rgba(28, 29, 32, 255));
+            if (gDiscord.col == 0) fillRounded({0, 0, 246, 4}, 0.5f, colAccent);
+            iconDiscord(32, 34, colAccent);
+            drawText(ellipsize(gDiscord.username, 20, true, 180), 56, 22, 20, gDiscord.col == 0 ? WHITE : rgba(200, 206, 218, 220), 0, true, false);
             hLine(12, 234, 62, 1.0f, rgba(255, 255, 255, 26));
             int ng = (int)gDiscord.guilds.size();
             int gFirst = std::max(0, gDiscord.guildSel - 8);
@@ -5955,14 +6463,17 @@ static void renderOverlays() {
                 float ry = 74.0f + (i - gFirst) * 46.0f;
                 bool sel = (i == gDiscord.guildSel);
                 if (sel) {
-                    fillRounded({10, ry, 226, 40}, 8, gDiscord.col == 0 ? rgba(88, 101, 242, 230) : rgba(255, 255, 255, 26));
+                    fillRounded({10, ry, 226, 40}, 8, gDiscord.col == 0 ? rgba(88, 101, 242, 238) : rgba(255, 255, 255, 28));
                 }
                 drawText(ellipsize(gDiscord.guilds[i].name, 17, sel, 202), 22, ry + 10, 17, sel ? WHITE : rgba(200, 205, 215, 235), 0, sel, false);
             }
+            if (gDiscord.col == 0) strokeRounded({2, 2, 242, SCREEN_H - 4}, 4.0f, 2.0f, withAlpha(colAccent, 0.85f));
 
             // Coluna 1: Canais / DMs
-            fillRounded({246, 0, 274, SCREEN_H}, 0.5f, rgba(43, 45, 49, 255));
-            drawText(gDiscord.guildSel == 0 ? "Conversas (DMs)" : "Canais de texto", 264, 22, 19, rgba(225, 228, 235, 240), 0, true, false);
+            fillRounded({246, 0, 274, SCREEN_H}, 0.5f, gDiscord.col == 1 ? rgba(48, 51, 58, 255) : rgba(41, 43, 47, 255));
+            if (gDiscord.col == 1) fillRounded({246, 0, 274, 4}, 0.5f, colAccent);
+            drawText(gDiscord.guildSel == 0 ? "Conversas (DMs)" : "Canais de texto", 264, 22, 19,
+                     gDiscord.col == 1 ? WHITE : rgba(208, 212, 222, 225), 0, true, false);
             hLine(258, 508, 62, 1.0f, rgba(255, 255, 255, 26));
             int nc = (int)gDiscord.channels.size();
             int cFirst = std::max(0, gDiscord.chanSel - 9);
@@ -5970,39 +6481,49 @@ static void renderOverlays() {
                 float ry = 74.0f + (i - cFirst) * 46.0f;
                 bool sel = (i == gDiscord.chanSel);
                 if (sel) {
-                    fillRounded({256, ry, 254, 40}, 8, gDiscord.col == 1 ? rgba(88, 101, 242, 230) : rgba(255, 255, 255, 26));
+                    fillRounded({256, ry, 254, 40}, 8, gDiscord.col == 1 ? rgba(88, 101, 242, 238) : rgba(255, 255, 255, 28));
                 }
                 drawText(ellipsize(gDiscord.channels[i].name, 17, sel, 232), 268, ry + 10, 17, sel ? WHITE : rgba(196, 200, 210, 235), 0, sel, false);
             }
+            if (gDiscord.col == 1) strokeRounded({248, 2, 270, SCREEN_H - 4}, 4.0f, 2.0f, withAlpha(colAccent, 0.85f));
 
-            // Coluna 2: Mensagens + composer
-            fillRounded({520, 0, 760, SCREEN_H}, 0.5f, rgba(49, 51, 56, 255));
-            drawText(ellipsize(gDiscord.activeChanName, 21, true, 410), 542, 20, 21, WHITE, 0, true, false);
-            drawText("L/R: colunas  |  -: sair", 1148, 25, 14, rgba(175, 180, 192, 220), 2, false, false);
+            // Coluna 2: Mensagens com quebra de linha (word-wrap) + composer
+            fillRounded({520, 0, 760, SCREEN_H}, 0.5f, gDiscord.col == 2 ? rgba(54, 57, 64, 255) : rgba(47, 49, 54, 255));
+            if (gDiscord.col == 2) fillRounded({520, 0, 760, 4}, 0.5f, colAccent);
+            drawText(ellipsize(gDiscord.activeChanName, 21, true, 390), 542, 20, 21, WHITE, 0, true, false);
+            drawText("L/R ou ←/→: colunas  |  -: sair", 1140, 25, 14, rgba(182, 188, 202, 225), 2, false, false);
             drawText(gDiscord.richPresence ? "RPC: ON" : "RPC: OFF", 1252, 24, 15,
                      gDiscord.richPresence ? rgba(87, 242, 135, 255) : rgba(165, 170, 180, 220), 2, true, false);
             hLine(520, SCREEN_W, 62, 1.0f, rgba(255, 255, 255, 24));
 
-            float my = 584.0f;
+            float my = 586.0f;
             int nm = (int)gDiscord.messages.size();
             int endIdx = std::max(0, nm - gDiscord.chatScroll);
-            for (int i = endIdx - 1; i >= 0 && my > 72.0f; i--) {
+            for (int i = endIdx - 1; i >= 0 && my > 76.0f; i--) {
                 const DiscMsg& dm = gDiscord.messages[i];
-                my -= 28.0f;
-                drawText(ellipsize(dm.content, 17, false, 700), 544, my, 17, rgba(226, 230, 236, 245), 0, false, false);
-                my -= 24.0f;
-                drawText(dm.author + (dm.time.empty() ? "" : "  " + dm.time), 544, my, 15, rgba(145, 165, 255, 240), 0, true, false);
+                std::vector<std::string> lines = wrapTextLines(dm.content, 17, false, 704);
+                for (int li = (int)lines.size() - 1; li >= 0 && my > 72.0f; li--) {
+                    my -= 22.0f;
+                    drawText(lines[li], 544, my, 17, rgba(232, 236, 242, 248), 0, false, false);
+                }
+                if (my > 72.0f) {
+                    my -= 22.0f;
+                    drawText(dm.author + (dm.time.empty() ? "" : "  " + dm.time), 544, my, 15, rgba(145, 165, 255, 245), 0, true, false);
+                }
                 my -= 10.0f;
             }
             if (nm == 0) {
                 drawText(gDiscord.clientBusy ? "Carregando mensagens..." : "Sem mensagens neste canal.", 900, 320, 19, rgba(180, 185, 198, 220), 1, false, false);
+            } else if (gDiscord.chatScroll > 0) {
+                drawText(format("↑ Rolando histórico (%d acima) — ↓ para recentes", gDiscord.chatScroll), 900, 74, 14, rgba(160, 180, 255, 225), 1, false, false);
             }
+            if (gDiscord.col == 2) strokeRounded({522, 2, 756, SCREEN_H - 4}, 4.0f, 2.0f, withAlpha(colAccent, 0.85f));
 
             // Caixa de envio
             SDL_FRect inp = {540, 606, 720, 48};
-            fillRounded(inp, 10, rgba(56, 58, 64, 255));
-            if (gDiscord.col == 2) strokeRounded(inp, 10, 1.8f, rgba(88, 101, 242, 230));
-            drawText("Pressione A para escrever uma mensagem...", 560, 619, 17, rgba(175, 180, 192, 230), 0, false, false);
+            fillRounded(inp, 10, rgba(60, 63, 70, 255));
+            if (gDiscord.col == 2) strokeRounded(inp, 10, 2.0f, colAccent);
+            drawText(gDiscord.col == 2 ? "Pressione A para escrever uma mensagem..." : "Mova para o chat (→ / R) para responder", 560, 619, 17, rgba(182, 188, 202, 235), 0, false, false);
 
             drawHints({{GLYPH_A, gDiscord.col == 2 ? "Enviar" : "Abrir"}, {GLYPH_Y, "Atualizar"}, {GLYPH_X, "RPC"}, {GLYPH_B, "Fechar"}});
         }
@@ -6016,14 +6537,14 @@ static void renderOverlays() {
     }
     if (app.launchTime > 0 && current()) {
         const Item& g = *current();
-        if (gTheme) {
+        if (gTheme == 1) {
             drawAtmosphere();
             float w = 236 + 120 * clampf(app.launchTime / 0.9f, 0, 1);
             drawCard(g, {(SCREEN_W - w) / 2, (SCREEN_H - w) / 2, w, w}, 3, 1.0f);
         }
-        SDL_Texture* t = gTheme ? nullptr : gWalls.get(g.id) ? gWalls.get(g.id) : g.blur;
+        SDL_Texture* t = (gTheme == 1) ? nullptr : gWalls.get(g.id) ? gWalls.get(g.id) : g.blur;
         float k = clampf(app.launchTime / 0.9f, 0, 1);
-        if (!gTheme) shade((int)(clampf(k * 3, 0, 1) * 255));
+        if (gTheme != 1) shade((int)(clampf(k * 3, 0, 1) * 255));
         if (t) {
             float z = 1.0f + 0.08f * k * k;
             SDL_FRect r = {SCREEN_W * (1 - z) / 2, SCREEN_H * (1 - z) / 2, SCREEN_W * z, SCREEN_H * z};
@@ -6042,7 +6563,7 @@ static void renderLock() {
     glow(SCREEN_W / 2, 396, 260, 260, rgba(200, 215, 255, (int)(50 + 50 * pulse)));
     strokeCircle(SCREEN_W / 2, 396, 68 + 3 * pulse, 2.5f, rgba(255, 255, 255, 220));
     fillCircle(SCREEN_W / 2, 396, 42, WHITE);
-    iconPad(SCREEN_W / 2, 396, DARK);
+    iconJoyConPair(SCREEN_W / 2, 396, DARK, WHITE);
     if (app.fade > 0) shade((int)(app.fade * app.fade * 255));
 }
 
