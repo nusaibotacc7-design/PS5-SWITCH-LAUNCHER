@@ -9,14 +9,6 @@ endif
 TOPDIR ?= $(CURDIR)
 include $(DEVKITPRO)/libnx/switch_rules
 
-#---------------------------------------------------------------------------------
-# TARGET is the name of the output
-# BUILD is the directory where object files & intermediate files will be placed
-# SOURCES is a list of directories containing source code
-# DATA is a list of directories containing data files
-# INCLUDES is a list of directories containing header files
-# ROMFS is the directory containing data to be bundled into the NRO
-#---------------------------------------------------------------------------------
 TARGET		:=	PS5Launcher
 BUILD		:=	build
 SOURCES		:=	source
@@ -24,14 +16,12 @@ DATA		:=	data
 INCLUDES	:=	include
 ROMFS		:=	romfs
 
-#---------------------------------------------------------------------------------
-# options for code generation
-#---------------------------------------------------------------------------------
 ARCH		:=	-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 
-CFLAGS		:=	-g -Wall -O2 -ffunction-sections \
-			$(ARCH) $(DEFINES)
+PKG_CFLAGS	:=	$(shell $(PORTLIBS)/bin/aarch64-none-elf-pkg-config --cflags SDL2_mixer SDL2_image SDL2_ttf sdl2)
+PKG_LIBS	:=	$(shell $(PORTLIBS)/bin/aarch64-none-elf-pkg-config --libs SDL2_mixer SDL2_image SDL2_ttf sdl2)
 
+CFLAGS		:=	-g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES) $(PKG_CFLAGS)
 CFLAGS		+=	$(INCLUDE) -D__SWITCH__
 
 CXXFLAGS	:=	$(CFLAGS) -fno-rtti -fno-exceptions
@@ -39,20 +29,10 @@ CXXFLAGS	:=	$(CFLAGS) -fno-rtti -fno-exceptions
 ASFLAGS		:=	-g $(ARCH)
 LDFLAGS		=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-LIBS		:=	-lSDL2_mixer -lSDL2_image -lSDL2_ttf -lSDL2 \
-			-lmpg123 -lvorbisidec -logg -lopusfile -lopus \
-			-lmodplug -lpng -ljpeg -lwebp -lfreetype -lbz2 -lz -lnx -lm
+LIBS		:=	$(PKG_LIBS) -lnx -lm
 
-#---------------------------------------------------------------------------------
-# list of directories containing libraries, this must be the top level containing
-# include and lib
-#---------------------------------------------------------------------------------
 LIBDIRS		:=	$(PORTLIBS) $(LIBNX)
 
-#---------------------------------------------------------------------------------
-# no real need to edit anything past this point unless you need to add additional
-# rules for different file extensions
-#---------------------------------------------------------------------------------
 ifneq ($(BUILD),$(notdir $(CURDIR)))
 
 export OUTPUT	:=	$(CURDIR)/$(TARGET)
@@ -68,9 +48,6 @@ CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
 
-#---------------------------------------------------------------------------------
-# use CXX for linking C++ projects, CC for standard C projects
-#---------------------------------------------------------------------------------
 ifeq ($(strip $(CPPFILES)),)
 	export LD	:=	$(CC)
 else
@@ -99,27 +76,21 @@ export NACP	:=	$(OUTPUT).nacp
 
 .PHONY: $(BUILD) clean all
 
-#---------------------------------------------------------------------------------
 all: $(BUILD)
 
 $(BUILD):
 	@[ -d $@ ] || mkdir -p $@
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
-#---------------------------------------------------------------------------------
 clean:
 	@echo clean ...
 	@rm -fr $(BUILD) $(TARGET).nro $(TARGET).nacp $(TARGET).elf
 
-#---------------------------------------------------------------------------------
 else
 .PHONY:	all
 
 DEPENDS	:=	$(OFILES:.o=.d)
 
-#---------------------------------------------------------------------------------
-# main targets
-#---------------------------------------------------------------------------------
 all	:	$(OUTPUT).nro
 
 $(OUTPUT).nro	:	$(OUTPUT).elf $(NACP)
@@ -128,15 +99,10 @@ $(OUTPUT).elf	:	$(OFILES)
 
 $(OFILES_SRC)	: $(HFILES_BIN)
 
-#---------------------------------------------------------------------------------
-# you need a rule to generate a binary file from a data file
-#---------------------------------------------------------------------------------
 %.bin.o	%_bin.h :	%.bin
 	@echo $(notdir $<)
 	@$(bin2o)
 
 -include $(DEPENDS)
 
-#---------------------------------------------------------------------------------
 endif
-#---------------------------------------------------------------------------------
