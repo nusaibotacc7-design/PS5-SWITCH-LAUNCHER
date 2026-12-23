@@ -57,7 +57,13 @@ static bool          gNsOk = false;
 static bool          gAccOk = false;
 static bool          gSetSysOk = false;
 static bool          gLblOk = false;
-static u32           gPlayTimeGen = 0;
+static u32               gPlayTimeGen = 0;
+static AppletType        gAppletType = AppletType_Application;
+static bool              gIsQlaunch = false;
+static AppletApplication gRunningApp = {};
+static bool              gHasRunningApp = false;
+static u64               gRunningAppId = 0;
+static std::string       gRunningAppName;
 static u32           gBatteryNext = 0;
 static u32           gBatteryVal = 100;
 static u32 cachedBatteryPct() {
@@ -3599,7 +3605,8 @@ enum Action {
     ACT_THEME, ACT_COLOR, ACT_LOGO, ACT_DISCORD,
     ACT_SET_MAIN, ACT_SET_NET, ACT_SET_BT, ACT_SET_DATA, ACT_SET_DATA_APP, ACT_APP_DEL_ASK, ACT_APP_DEL_DO,
     ACT_SAVE_DEL_ASK1, ACT_SAVE_DEL_ASK2, ACT_SAVE_DEL_DO,
-    ACT_SET_DISPLAY, ACT_SET_USERS, ACT_SET_SYS, ACT_SET_LAUNCHER
+    ACT_SET_DISPLAY, ACT_SET_USERS, ACT_SET_SYS, ACT_SET_LAUNCHER,
+    ACT_QHOME_ASK, ACT_QHOME_DO, ACT_APP_RESUME, ACT_APP_CLOSE
 };
 
 enum SettingsPage {
@@ -3626,7 +3633,7 @@ struct Menu {
 
 struct App {
     bool running = true;
-    bool locked = true;
+    bool locked = false;
     bool grid = false;
     int lastGridPage = -1;
     float enter = 0, hx = 0, hy = 0;
@@ -3823,8 +3830,102 @@ static void openPowerMenu() {
     });
 }
 
+#define QLAUNCH_SRC_EXEFS   "romfs:/qlaunch/exefs.nsp"
+#define QLAUNCH_SRC_TOOLBOX "romfs:/qlaunch/toolbox.json"
+#define QLAUNCH_DST_DIR     "sdmc:/atmosphere/contents/0100000000001000"
+#define QLAUNCH_DST_EXEFS   QLAUNCH_DST_DIR "/exefs.nsp"
+#define QLAUNCH_DST_TOOLBOX QLAUNCH_DST_DIR "/toolbox.json"
+
+static bool isHomeMenuInstalled() {
+    struct stat st;
+    return stat(QLAUNCH_DST_EXEFS, &st) == 0 && st.st_size > 0;
+}
+
+static bool copyFileChecked(const char* src, const char* dst, std::string& err) {
+    FILE* in = fopen(src, "rb");
+    if (!in) {
+        err = std::string("Arquivo ausente no RomFS: ") + src;
+        return false;
+    }
+    if (fseek(in, 0, SEEK_END) != 0) {
+        fclose(in);
+        err = std::string("Erro ao ler tamanho: ") + src;
+        return false;
+    }
+    long srcSize = ftell(in);
+    if (srcSize <= 0 || fseek(in, 0, SEEK_SET) != 0) {
+        fclose(in);
+        err = std::string("Arquivo de origem inválido/vazio: ") + src;
+        return false;
+    }
+    FILE* out = fopen(dst, "wb");
+    if (!out) {
+        fclose(in);
+        err = std::string("Falha ao criar arquivo no SD: ") + dst;
+        return false;
+    }
+    char buf[32768];
+    size_t n = 0;
+    size_t total = 0;
+    bool writeOk = true;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) {
+            writeOk = false;
+            break;
+        }
+        total += n;
+    }
+    bool readErr = ferror(in) != 0;
+    if (fflush(out) != 0) writeOk = false;
+    fclose(in);
+    if (fclose(out) != 0) writeOk = false;
+    if (!writeOk || readErr || (long)total != srcSize || total == 0) {
+        remove(dst);
+        err = "Falha na cópia: tamanho divergente.";
+        return false;
+    }
+    struct stat dstSt;
+    if (stat(dst, &dstSt) != 0 || (long)dstSt.st_size != srcSize || dstSt.st_size <= 0) {
+        remove(dst);
+        err = "Validação final da cópia falhou.";
+        return false;
+    }
+    return true;
+}
+
+static bool enableHomeMenu(std::string& err) {
+    mkdir("sdmc:/atmosphere", 0777);
+    mkdir("sdmc:/atmosphere/contents", 0777);
+    mkdir(QLAUNCH_DST_DIR, 0777);
+    if (!copyFileChecked(QLAUNCH_SRC_EXEFS, QLAUNCH_DST_EXEFS, err)) return false;
+    if (!copyFileChecked(QLAUNCH_SRC_TOOLBOX, QLAUNCH_DST_TOOLBOX, err)) {
+        remove(QLAUNCH_DST_EXEFS);
+        return false;
+    }
+    return true;
+}
+
+static void disableHomeMenu() {
+    remove(QLAUNCH_DST_EXEFS);
+    remove(QLAUNCH_DST_TOOLBOX);
+    rmdir(QLAUNCH_DST_DIR);
+}
+
+static void clearRunningApp() {
+    if (gHasRunningApp) {
+        appletApplicationClose(&gRunningApp);
+        std::memset(&gRunningApp, 0, sizeof(gRunningApp));
+        gHasRunningApp = false;
+        gRunningAppId = 0;
+        gRunningAppName.clear();
+    }
+}
+
 static void openSettings(int sel = 0) {
+    bool qHomeOn = isHomeMenuInstalled();
     openFullMenu(SET_MAIN, "Configurações", {}, {
+        {qHomeOn ? "Menu HOME Padrão: Ativado (Voltar ao Original)"
+                 : "Menu HOME Padrão: Desativado (Ativar)", ACT_QHOME_ASK, qHomeOn ? 0 : 1},
         {"Rede e Internet", ACT_SET_NET},
         {"Bluetooth", ACT_SET_BT},
         {"Gerenciamento de Dados", ACT_SET_DATA},
@@ -4967,6 +5068,60 @@ static void runAction(Action a, int arg) {
                 refreshView();
             }
             break;
+        case ACT_QHOME_ASK: {
+            bool enable = (arg != 0);
+            openMenu(enable ? "Ativar Menu HOME Padrão" : "Voltar ao Menu HOME Original",
+                     {enable ? "Instala os arquivos em /atmosphere/contents/0100000000001000."
+                             : "Remove a substituição do qlaunch do cartão SD.",
+                      "O console será reiniciado para aplicar a alteração."},
+                     {{"Confirmar e Reiniciar", ACT_QHOME_DO, arg},
+                      {"Cancelar", ACT_BACK_SET}});
+            break;
+        }
+        case ACT_QHOME_DO: {
+            bool enable = (arg != 0);
+            if (enable) {
+                std::string err;
+                if (!enableHomeMenu(err)) {
+                    app.showToast(ellipsize(err, 18, false, 720));
+                    openSettings(0);
+                    break;
+                }
+            } else {
+                disableHomeMenu();
+            }
+            Result rc = bpcInitialize();
+            if (R_SUCCEEDED(rc)) {
+                rc = bpcRebootSystem();
+                bpcExit();
+            }
+            if (R_FAILED(rc)) {
+                app.showToast(format("Alterado! Reinicie manualmente (0x%X)", rc));
+                openSettings(0);
+            }
+            break;
+        }
+        case ACT_APP_RESUME:
+            if (gIsQlaunch && gHasRunningApp) {
+                if (appletApplicationCheckFinished(&gRunningApp)) {
+                    clearRunningApp();
+                    app.showToast("O jogo já foi encerrado.");
+                } else {
+                    Result rc = appletApplicationRequestForApplicationToGetForeground(&gRunningApp);
+                    if (R_FAILED(rc)) app.showToast(format("Falha ao retomar o jogo (0x%X)", rc));
+                }
+            }
+            break;
+        case ACT_APP_CLOSE:
+            if (gIsQlaunch && gHasRunningApp) {
+                if (!appletApplicationCheckFinished(&gRunningApp)) {
+                    Result rc = appletApplicationRequestExit(&gRunningApp);
+                    if (R_FAILED(rc)) appletApplicationTerminate(&gRunningApp);
+                }
+                clearRunningApp();
+                app.showToast("Jogo encerrado.");
+            }
+            break;
         default: break;
     }
 }
@@ -4981,7 +5136,7 @@ static void handleInput(u64 k) {
         return;
     }
     if (k & HidNpadButton_Plus) {
-        app.running = false;
+        if (!gIsQlaunch) app.running = false;
         return;
     }
     if (app.launchTime > 0) return;
@@ -5238,6 +5393,18 @@ static void handleInput(u64 k) {
         else app.focus = FOCUS_GAMES;
         return;
     }
+    if (gIsQlaunch && gHasRunningApp) {
+        if (k & HidNpadButton_X) {
+            gAudio.play(SFX_BACK);
+            runAction(ACT_APP_CLOSE, 0);
+            return;
+        }
+        if (a && app.focus == FOCUS_GAMES) {
+            gAudio.play(SFX_SELECT);
+            runAction(ACT_APP_RESUME, 0);
+            return;
+        }
+    }
     if ((k & HidNpadButton_X) && current()) {
         gAudio.play(SFX_SELECT);
         openOptions();
@@ -5391,14 +5558,36 @@ static void update(float dt) {
     }
     app.bgT = std::min(1.0f, app.bgT + dt * 2.2f);
 
+    if (gHasRunningApp && appletApplicationCheckFinished(&gRunningApp))
+        clearRunningApp();
+
     if (app.launchTime > 0) {
         app.launchTime += dt;
         Item* l = current();
         if (l && !app.launchSent && app.launchTime > 0.9f) {
             app.launchSent = true;
-            Result rc = appletRequestLaunchApplication(l->id, nullptr);
-            if (R_SUCCEEDED(rc)) addRecent(l->key);
-            else {
+            Result rc = 0;
+            if (gAppletType == AppletType_SystemApplet) {
+                clearRunningApp();
+                rc = appletCreateApplication(&gRunningApp, l->id);
+                if (R_SUCCEEDED(rc)) {
+                    rc = appletApplicationStart(&gRunningApp);
+                    if (R_SUCCEEDED(rc)) {
+                        gHasRunningApp = true;
+                        gRunningAppId = l->id;
+                        gRunningAppName = l->name;
+                        addRecent(l->key);
+                        app.launchTime = 0;
+                    } else {
+                        appletApplicationClose(&gRunningApp);
+                        std::memset(&gRunningApp, 0, sizeof(gRunningApp));
+                    }
+                }
+            } else {
+                rc = appletRequestLaunchApplication(l->id, nullptr);
+                if (R_SUCCEEDED(rc)) addRecent(l->key);
+            }
+            if (R_FAILED(rc)) {
                 app.launchTime = 0;
                 app.showToast(format("Não foi possível iniciar o jogo (0x%X)", rc));
             }
@@ -6104,6 +6293,16 @@ static void renderHome() {
         renderDetails();
         drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_ZL, "Discord"}, {GLYPH_Y, "Grade"}});
     }
+    if (gIsQlaunch && gHasRunningApp && !app.grid) {
+        float pulse = 0.65f + 0.35f * std::sin(gTime * 3.2f);
+        SDL_FRect bar = {SCREEN_W / 2.0f - 335.0f, 78.0f, 670.0f, 40.0f};
+        fillRounded(bar, 20.0f, rgba(10, 16, 22, 222));
+        strokeRounded(bar, 20.0f, 1.4f, rgba(52, 224, 162, (int)(175 * pulse)));
+        fillCircle(bar.x + 22.0f, bar.y + 20.0f, 5.5f, rgba(52, 224, 162, 255));
+        std::string runLabel = "Jogo em execução: " + ellipsize(gRunningAppName, 17, true, 260);
+        drawText(runLabel, bar.x + 38.0f, bar.y + 10.0f, 17, WHITE, 0, true, false);
+        drawText("A: Retomar   |   X: Fechar jogo", bar.x + bar.w - 20.0f, bar.y + 11.0f, 16, rgba(190, 238, 220, 240), 2, false, false);
+    }
 }
 
 // ============================================================================
@@ -6250,7 +6449,7 @@ static void renderOverlays() {
                 case ACT_SET_BT: case ACT_BT_TOGGLE: case ACT_BT_PROBE: iconBluetooth(ix, iy, c); break;
                 case ACT_DISCORD: iconDiscord(ix, iy, c); break;
                 case ACT_MII: case ACT_NEWUSER: case ACT_PROFILES: case ACT_SET_USERS: case ACT_USER_DETAIL: case ACT_USER_USE: case ACT_USER_NICK: case ACT_USER_ICON: iconUserBadge(ix, iy, c); break;
-                case ACT_POWER: case ACT_EXIT: case ACT_SET_SYS: case ACT_SLEEP: case ACT_REBOOT_ASK: case ACT_PAYLOAD_ASK: case ACT_SHUTDOWN_ASK: iconPower(ix, iy, c); break;
+                case ACT_POWER: case ACT_EXIT: case ACT_SET_SYS: case ACT_SLEEP: case ACT_REBOOT_ASK: case ACT_PAYLOAD_ASK: case ACT_SHUTDOWN_ASK: case ACT_QHOME_ASK: iconPower(ix, iy, c); break;
                 case ACT_KEY: iconKey(ix, iy, c); break;
                 case ACT_SET_DATA: case ACT_SET_DATA_APP: case ACT_CLEAR_CACHE: case ACT_UNHIDE_ALL: iconStorage(ix, iy, c); break;
                 case ACT_APP_DEL_ASK: case ACT_SAVE_DEL_ASK1: iconTrash(ix, iy, c); break;
@@ -6552,21 +6751,112 @@ static void renderOverlays() {
 }
 
 static void renderLock() {
-    drawAtmosphere();
-    drawParticles(1.0f);
-    drawText(clockText(), SCREEN_W - 48, 34, 26, WHITE, 2);
-    drawText("Pressione qualquer botão no seu controle.", SCREEN_W / 2, 150, 24, WHITE, 1);
     float pulse = 0.5f + 0.5f * std::sin(gTime * 2.2f);
-    glow(SCREEN_W / 2, 396, 260, 260, rgba(200, 215, 255, (int)(50 + 50 * pulse)));
-    strokeCircle(SCREEN_W / 2, 396, 68 + 3 * pulse, 2.5f, rgba(255, 255, 255, 220));
-    fillCircle(SCREEN_W / 2, 396, 42, WHITE);
-    iconJoyConPair(SCREEN_W / 2, 396, DARK, WHITE);
+    const Profile* prof = (!gProfiles.empty() && app.activeProfile >= 0 && app.activeProfile < (int)gProfiles.size())
+        ? &gProfiles[app.activeProfile] : nullptr;
+
+    if (gTheme == 1) {
+        // Tema 1 (PS4): fundo Flow conforme gColor, barra superior translúcida,
+        // relógio grande, avatar + nome centralizados e aviso pulsante na base.
+        drawAtmosphere();
+        drawParticles(0.45f);
+        SDL_SetRenderDrawColor(gRen, 0, 0, 0, 74);
+        SDL_FRect topBar = {0, 0, (float)SCREEN_W, 56.0f};
+        SDL_RenderFillRectF(gRen, &topBar);
+        hLine(0, SCREEN_W, 56.0f, rgba(255, 255, 255, 38));
+        drawText("Nintendo Switch", 36, 17, 19, rgba(232, 238, 250, 225), 0, false, false);
+        if (gPsmOk) drawText(format("%u%%", cachedBatteryPct()), SCREEN_W - 140, 17, 18, rgba(235, 240, 250, 230), 2, false, false);
+        drawText(clockText(), SCREEN_W - 36, 17, 19, WHITE, 2, false, false);
+
+        drawText(clockText(), 96, 210, 76, WHITE, 0, true);
+        drawText("Modo de Repouso encerrado", 100, 304, 21, rgba(220, 230, 248, 200), 0, false, false);
+
+        float acx = SCREEN_W * 0.5f + 130.0f;
+        float acy = 335.0f;
+        if (prof) {
+            glow(acx, acy, 200, 200, rgba(255, 255, 255, (int)(32 + 24 * pulse)));
+            strokeCircle(acx, acy, 64.0f, 2.5f, rgba(255, 255, 255, 190));
+            drawAvatar(*prof, acx, acy, 58.0f, 1.0f);
+            drawText(ellipsize(prof->name, 26, true, 360), acx, acy + 78.0f, 26, WHITE, 1, true);
+        }
+
+        int pa = (int)(165 + 90 * pulse);
+        iconSmallPad(SCREEN_W / 2.0f - 235.0f, 613.0f, rgba(255, 255, 255, pa));
+        drawText("Pressione qualquer botão para continuar", SCREEN_W / 2.0f + 12.0f, 600.0f, 22, rgba(255, 255, 255, pa), 1, false, true);
+    } else if (gTheme == 2) {
+        // Tema 2 (Moderno - 100% Nintendo Switch / NSW): grade sutil esmeralda/ciano,
+        // papel de parede escurecido do último jogo e card translúcido com botão pulsante.
+        SDL_Texture* bg = app.bgCur;
+        if (!bg && !gRecent.empty()) {
+            for (const Item& it : gItems) {
+                if (it.key == gRecent[0]) { bg = gWalls.get(it.id); break; }
+            }
+        }
+        if (bg) {
+            SDL_SetRenderDrawColor(gRen, 6, 12, 16, 255);
+            SDL_RenderClear(gRen);
+            drawBgLayer(bg, 0.30f, 0.0f);
+            gradientQuad(0, 0, SCREEN_W, SCREEN_H,
+                         rgba(6, 18, 18, 175), rgba(6, 14, 22, 195),
+                         rgba(4, 10, 14, 225), rgba(6, 22, 18, 210));
+        } else {
+            drawAtmosphere();
+        }
+        // Grade minimalista sutil em verde-esmeralda / ciano
+        SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_BLEND);
+        for (float gx = 0; gx < SCREEN_W; gx += 64.0f) {
+            SDL_SetRenderDrawColor(gRen, 42, 215, 160, 14);
+            SDL_FRect lr = {gx, 0, 1.0f, (float)SCREEN_H};
+            SDL_RenderFillRectF(gRen, &lr);
+        }
+        for (float gy = 0; gy < SCREEN_H; gy += 64.0f)
+            hLine(0, SCREEN_W, gy, rgba(42, 215, 160, 14));
+        glow(240, 160, 560, 420, rgba(32, 200, 145, (int)(36 + 22 * pulse)));
+        glow(1040, 560, 560, 420, rgba(24, 155, 205, (int)(32 + 18 * pulse)));
+
+        // Relógio grande no canto superior direito
+        drawText(clockText(), SCREEN_W - 56, 36, 52, WHITE, 2, true);
+        if (gPsmOk) drawText(format("Bateria %u%%", cachedBatteryPct()), SCREEN_W - 56, 98, 16, rgba(168, 228, 206, 210), 2, false, false);
+
+        // Card central translúcido moderno
+        SDL_FRect card = {SCREEN_W / 2.0f - 240.0f, 185.0f, 480.0f, 340.0f};
+        fillRounded(card, 24.0f, rgba(10, 20, 24, 216));
+        strokeRounded(card, 24.0f, 1.8f, rgba(52, 224, 162, (int)(110 + 70 * pulse)));
+        if (prof) {
+            glow(SCREEN_W / 2.0f, 272.0f, 170, 170, rgba(42, 220, 158, (int)(34 + 26 * pulse)));
+            strokeCircle(SCREEN_W / 2.0f, 272.0f, 56.0f, 2.5f, rgba(52, 224, 162, 220));
+            drawAvatar(*prof, SCREEN_W / 2.0f, 272.0f, 50.0f, 1.0f);
+            drawText(ellipsize(prof->name, 26, true, 360), SCREEN_W / 2.0f, 340.0f, 26, WHITE, 1, true, false);
+        }
+        SDL_FRect badge = {SCREEN_W / 2.0f - 32.0f, 378.0f, 64.0f, 24.0f};
+        fillRounded(badge, 6.0f, rgba(46, 214, 152, 240));
+        drawText("NSW", SCREEN_W / 2.0f, 381.0f, 14, DARK, 1, true, false);
+
+        SDL_FRect btn = {SCREEN_W / 2.0f - 165.0f, 426.0f, 330.0f, 62.0f};
+        glow(SCREEN_W / 2.0f, 457.0f, 380, 110, rgba(40, 220, 155, (int)(40 + 48 * pulse)));
+        fillRounded(btn, 16.0f, rgba(32, 188, 132, (int)(215 + 36 * pulse)));
+        strokeRounded(btn, 16.0f, 2.0f, rgba(168, 255, 222, (int)(160 + 85 * pulse)));
+        drawText("Desbloquear Console", SCREEN_W / 2.0f, 443.0f, 22, rgba(6, 20, 16, 255), 1, true, false);
+    } else {
+        // Tema 0 (PS5): feixe dourado, ondas, partículas douradas e par de Joy-Cons pulsante.
+        drawAtmosphere();
+        drawParticles(1.0f);
+        drawText(clockText(), SCREEN_W - 48, 34, 26, WHITE, 2);
+        drawText("Pressione qualquer botão no seu controle.", SCREEN_W / 2, 150, 24, WHITE, 1);
+        glow(SCREEN_W / 2, 396, 260, 260, rgba(200, 215, 255, (int)(50 + 50 * pulse)));
+        strokeCircle(SCREEN_W / 2, 396, 68 + 3 * pulse, 2.5f, rgba(255, 255, 255, 220));
+        fillCircle(SCREEN_W / 2, 396, 42, WHITE);
+        iconJoyConPair(SCREEN_W / 2, 396, DARK, WHITE);
+    }
     if (app.fade > 0) shade((int)(app.fade * app.fade * 255));
 }
 
 static void onApplet(AppletHookType hook, void*) {
     if (hook == AppletHookType_OnResume) {
-        app.locked = true;
+        if (app.screen == SCR_HOME) {
+            app.locked = true;
+            app.fade = 1.0f;
+        }
         gPlayTimeGen++;
         gBatteryNext = 0;
     }
@@ -6575,9 +6865,8 @@ static void onApplet(AppletHookType hook, void*) {
 static void loadingScreen(int count) {
     if (count % 4 != 0) return;
     gFrame++;
-    SDL_SetRenderDrawColor(gRen, 4, 5, 12, 255);
+    SDL_SetRenderDrawColor(gRen, 0, 0, 0, 255);
     SDL_RenderClear(gRen);
-    drawText(format("Carregando biblioteca... %d", count), SCREEN_W / 2, 346, 24, WHITE, 1);
     SDL_RenderPresent(gRen);
     appletMainLoop();
 }
@@ -6586,6 +6875,8 @@ static void loadingScreen(int count) {
 //  main
 // ============================================================================
 int main(int argc, char** argv) {
+    gAppletType = appletGetAppletType();
+    gIsQlaunch = (gAppletType == AppletType_SystemApplet || gAppletType == AppletType_LibraryApplet);
     bool romfsOk = R_SUCCEEDED(romfsInit());
     bool plOk = R_SUCCEEDED(plInitialize(PlServiceType_User));
     gNsOk = R_SUCCEEDED(nsInitialize());
@@ -6607,6 +6898,7 @@ int main(int argc, char** argv) {
     mkdir(BASE_DIR "/sfx", 0777);
     mkdir(BASE_DIR "/sfx/ps4", 0777);
     mkdir(BASE_DIR "/sfx/ps5", 0777);
+    mkdir(BASE_DIR "/sfx/modern", 0777);
     mkdir(BASE_DIR "/my-pictures", 0777);
 
     bool ok = SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) == 0;
@@ -6656,6 +6948,7 @@ int main(int argc, char** argv) {
         gWalls.init(curlOk);
         gDiscord.init(curlOk);
 
+        app.locked = false;
         gInput.init();
         Uint64 last = SDL_GetPerformanceCounter();
         const double freq = (double)SDL_GetPerformanceFrequency();
@@ -6688,6 +6981,7 @@ int main(int argc, char** argv) {
     }
 
     // ---- limpeza ----
+    clearRunningApp();
     if (gJob.busy()) {
         SDL_AtomicSet(&gJob.cancel, 1);
         SDL_WaitThread(gJob.thread, nullptr);
