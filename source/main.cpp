@@ -60,11 +60,101 @@ static bool          gSetSysOk = false;
 static bool          gLblOk = false;
 static u32               gPlayTimeGen = 0;
 static AppletType        gAppletType = AppletType_Application;
+static bool              gBootAsQlaunch = false;
+static bool              gBootRomfsOk = false;
 static bool              gIsQlaunch = false;
+static bool              gQlaunchNeedForeground = false;
 static AppletApplication gRunningApp = {};
 static bool              gHasRunningApp = false;
 static u64               gRunningAppId = 0;
 static std::string       gRunningAppName;
+
+static void qlaunchGainForeground() {
+    if (!gIsQlaunch) return;
+    appletLoadAndApplyIdlePolicySettings();
+    appletUnlockForeground();
+    appletRequestToGetForeground();
+    appletSetFocusHandlingMode(AppletFocusHandlingMode_NoSuspend);
+}
+
+extern "C" {
+    extern u32 __nx_applet_type;
+    void __libnx_init_time(void);
+    void __libnx_init_cwd(void);
+    void __attribute__((weak)) __nx_win_init(void);
+    void __attribute__((weak)) __nx_win_exit(void);
+    void __attribute__((weak)) userAppInit(void);
+    void __attribute__((weak)) userAppExit(void);
+
+    void __appInit(void) {
+        Result rc;
+        u64 pid = 0;
+        if (R_SUCCEEDED(svcGetInfo(&pid, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) && pid == 0x0100000000001000ULL) {
+            gBootAsQlaunch = true;
+            __nx_applet_type = AppletType_SystemApplet;
+        }
+
+        rc = smInitialize();
+        if (R_FAILED(rc))
+            diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_SM));
+
+        if (hosversionGet() == 0) {
+            rc = setsysInitialize();
+            if (R_SUCCEEDED(rc)) {
+                SetSysFirmwareVersion fw;
+                rc = setsysGetFirmwareVersion(&fw);
+                if (R_SUCCEEDED(rc))
+                    hosversionSet(MAKEHOSVERSION(fw.major, fw.minor, fw.micro));
+                setsysExit();
+            }
+        }
+
+        rc = appletInitialize();
+        if (R_FAILED(rc))
+            diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_AM));
+
+        if (__nx_applet_type != AppletType_None) {
+            rc = hidInitialize();
+            if (R_FAILED(rc))
+                diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_HID));
+        }
+
+        rc = timeInitialize();
+        if (R_FAILED(rc))
+            diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_Time));
+        __libnx_init_time();
+
+        rc = fsInitialize();
+        if (R_FAILED(rc))
+            diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_FS));
+        fsdevMountSdmc();
+        __libnx_init_cwd();
+
+        if (gBootAsQlaunch) {
+            gBootRomfsOk = R_SUCCEEDED(romfsInit());
+        }
+
+        if (&__nx_win_init)
+            __nx_win_init();
+        if (&userAppInit)
+            userAppInit();
+    }
+
+    void __appExit(void) {
+        if (&userAppExit) userAppExit();
+        if (&__nx_win_exit) __nx_win_exit();
+        if (gBootRomfsOk) {
+            romfsExit();
+            gBootRomfsOk = false;
+        }
+        fsdevUnmountAll();
+        fsExit();
+        timeExit();
+        hidExit();
+        appletExit();
+        smExit();
+    }
+}
 static u32           gBatteryNext = 0;
 static u32           gBatteryVal = 100;
 static u32 cachedBatteryPct() {
@@ -3837,11 +3927,83 @@ static std::string queryAmsStr() {
     return out;
 }
 
+static Service gAmsBpcSrv = {};
+
+static Result amsBpcInitialize() {
+    if (serviceIsActive(&gAmsBpcSrv)) return 0;
+    return smGetService(&gAmsBpcSrv, "bpc:ams");
+}
+
+static void amsBpcExit() {
+    serviceClose(&gAmsBpcSrv);
+}
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+static Result amsBpcSetRebootPayload(const void* src, size_t size) {
+    return serviceDispatch(&gAmsBpcSrv, 65001,
+        .buffer_attrs = { SfBufferAttr_In | SfBufferAttr_HipcMapAlias },
+        .buffers = { { src, size } },
+    );
+}
+#pragma GCC diagnostic pop
+
+static void rebootToHekate() {
+    const char* paths[2] = {
+        "sdmc:/atmosphere/reboot_payload.bin",
+        "sdmc:/bootloader/update.bin"
+    };
+    const size_t PAYLOAD_MAX = 0x24000;
+    std::vector<u8> payload;
+    bool loaded = false;
+
+    for (const char* p : paths) {
+        struct stat st;
+        if (stat(p, &st) != 0 || st.st_size <= 0 || (size_t)st.st_size > PAYLOAD_MAX) continue;
+        FILE* f = fopen(p, "rb");
+        if (!f) continue;
+        payload.assign(PAYLOAD_MAX, 0);
+        size_t got = fread(payload.data(), 1, (size_t)st.st_size, f);
+        fclose(f);
+        if (got == (size_t)st.st_size) {
+            loaded = true;
+            break;
+        }
+    }
+
+    Result rc = MAKERESULT(Module_Libnx, 1);
+    if (loaded) {
+        rc = amsBpcInitialize();
+        if (R_SUCCEEDED(rc)) {
+            rc = amsBpcSetRebootPayload(payload.data(), payload.size());
+            amsBpcExit();
+            if (R_SUCCEEDED(rc)) {
+                rc = spsmInitialize();
+                if (R_SUCCEEDED(rc)) {
+                    rc = spsmShutdown(true);
+                    spsmExit();
+                    if (R_SUCCEEDED(rc)) return;
+                }
+            }
+        }
+    }
+
+    rc = bpcInitialize();
+    if (R_SUCCEEDED(rc)) {
+        rc = bpcRebootSystem();
+        bpcExit();
+    }
+    if (R_FAILED(rc) && R_SUCCEEDED(spsmInitialize())) {
+        rc = spsmShutdown(true);
+        spsmExit();
+    }
+    if (R_FAILED(rc)) app.showToast(format("Reinício indisponível (0x%X)", rc));
+}
+
 static void openPowerMenu() {
     openMenu("Energia", {}, {
         {"Modo de repouso", ACT_SLEEP},
-        {"Reiniciar o console", ACT_REBOOT_ASK},
-        {"Reiniciar para Payload / Hekate", ACT_PAYLOAD_ASK},
+        {"Reiniciar (Hekate)", ACT_PAYLOAD_ASK},
         {"Desligar o console", ACT_SHUTDOWN_ASK},
         {"Fechar o launcher", ACT_EXIT},
         {"Cancelar", ACT_CLOSE}
@@ -4155,8 +4317,7 @@ static void openSysSettings(int sel = 0) {
         payloadFound
     }, {
         {"Modo de repouso", ACT_SLEEP},
-        {"Reiniciar o console", ACT_REBOOT_ASK},
-        {"Reiniciar para Payload / Hekate", ACT_PAYLOAD_ASK},
+        {"Reiniciar (Hekate)", ACT_PAYLOAD_ASK},
         {"Desligar o console", ACT_SHUTDOWN_ASK},
         {"Voltar", ACT_BACK_SET}
     }, sel);
@@ -4281,6 +4442,10 @@ static void launchGame() {
         gAudio.setMusic(!gAudio.musicOn);
         app.showToast(gAudio.musicOn ? "Música ligada" : "Música desligada");
     } else if (g->kind == K_BREW) {
+        if (gIsQlaunch) {
+            app.showToast("Homebrews exigem o hbmenu no modo qlaunch");
+            return;
+        }
         std::string args = "\"" + g->path + "\"";
         if (envHasNextLoad() && R_SUCCEEDED(envSetNextLoad(g->path.c_str(), args.c_str()))) app.running = false;
         else app.showToast("Este modo não permite abrir homebrews");
@@ -5000,33 +5165,25 @@ static void runAction(Action a, int arg) {
             break;
         }
         case ACT_REBOOT_ASK:
-            openMenu("Reiniciar console?", {"O Switch será reiniciado agora."}, {
+            openMenu("Reiniciar (Hekate)?", {"O Switch fará warm-reboot direto para o Hekate."}, {
                 {"Confirmar reinicialização", ACT_REBOOT},
                 {"Cancelar", ACT_SET_SYS}
             });
             break;
-        case ACT_REBOOT: {
-            Result rc = bpcInitialize();
-            if (R_SUCCEEDED(rc)) { rc = bpcRebootSystem(); bpcExit(); }
-            if (R_FAILED(rc) && R_SUCCEEDED(spsmInitialize())) { rc = spsmShutdown(true); spsmExit(); }
-            if (R_FAILED(rc)) app.showToast(format("Reinício negado (0x%X)", rc));
+        case ACT_REBOOT:
+            rebootToHekate();
             break;
-        }
         case ACT_PAYLOAD_ASK:
-            openMenu("Reiniciar para Payload?", {
-                "Usa reboot_payload.bin / Hekate no Atmosphère, se configurado."
+            openMenu("Reiniciar (Hekate)?", {
+                "Envia reboot_payload.bin ou update.bin sem perder o desbloqueio."
             }, {
-                {"Confirmar reboot para Payload", ACT_PAYLOAD},
+                {"Confirmar reboot (Hekate)", ACT_PAYLOAD},
                 {"Cancelar", ACT_SET_SYS}
             });
             break;
-        case ACT_PAYLOAD: {
-            Result rc = bpcInitialize();
-            if (R_SUCCEEDED(rc)) { rc = bpcRebootSystem(); bpcExit(); }
-            if (R_FAILED(rc) && R_SUCCEEDED(spsmInitialize())) { rc = spsmShutdown(true); spsmExit(); }
-            if (R_FAILED(rc)) app.showToast(format("Payload reboot indisponível (0x%X)", rc));
+        case ACT_PAYLOAD:
+            rebootToHekate();
             break;
-        }
         case ACT_SHUTDOWN_ASK:
             openMenu("Desligar console?", {"O Nintendo Switch será desligado."}, {
                 {"Confirmar desligamento", ACT_SHUTDOWN},
@@ -5126,15 +5283,8 @@ static void runAction(Action a, int arg) {
             } else {
                 disableHomeMenu();
             }
-            Result rc = bpcInitialize();
-            if (R_SUCCEEDED(rc)) {
-                rc = bpcRebootSystem();
-                bpcExit();
-            }
-            if (R_FAILED(rc)) {
-                app.showToast(format("Alterado! Reinicie manualmente (0x%X)", rc));
-                openSettings(0);
-            }
+            rebootToHekate();
+            openSettings(0);
             break;
         }
         case ACT_APP_RESUME:
@@ -5603,12 +5753,13 @@ static void update(float dt) {
         if (l && !app.launchSent && app.launchTime > 0.9f) {
             app.launchSent = true;
             Result rc = 0;
-            if (gAppletType == AppletType_SystemApplet) {
+            if (gIsQlaunch || gAppletType == AppletType_SystemApplet) {
                 clearRunningApp();
                 rc = appletCreateApplication(&gRunningApp, l->id);
                 if (R_SUCCEEDED(rc)) {
                     rc = appletApplicationStart(&gRunningApp);
                     if (R_SUCCEEDED(rc)) {
+                        appletApplicationRequestForApplicationToGetForeground(&gRunningApp);
                         gHasRunningApp = true;
                         gRunningAppId = l->id;
                         gRunningAppName = l->name;
@@ -6919,7 +7070,10 @@ static void renderLock() {
 }
 
 static void onApplet(AppletHookType hook, void*) {
-    if (hook == AppletHookType_OnResume) {
+    if (hook == AppletHookType_OnFocusState || hook == AppletHookType_RequestToDisplay) {
+        if (gIsQlaunch) gQlaunchNeedForeground = true;
+    } else if (hook == AppletHookType_OnResume) {
+        if (gIsQlaunch) gQlaunchNeedForeground = true;
         if (app.screen == SCR_HOME) {
             app.locked = true;
             app.fade = 1.0f;
@@ -6943,8 +7097,8 @@ static void loadingScreen(int count) {
 // ============================================================================
 int main(int argc, char** argv) {
     gAppletType = appletGetAppletType();
-    gIsQlaunch = (gAppletType == AppletType_SystemApplet || gAppletType == AppletType_LibraryApplet);
-    bool romfsOk = R_SUCCEEDED(romfsInit());
+    gIsQlaunch = gBootAsQlaunch || (gAppletType == AppletType_SystemApplet);
+    bool romfsOk = gBootRomfsOk ? true : R_SUCCEEDED(romfsInit());
     bool plOk = R_SUCCEEDED(plInitialize(PlServiceType_User));
     gNsOk = R_SUCCEEDED(nsInitialize());
     gNifmOk = R_SUCCEEDED(nifmInitialize(NifmServiceType_Admin)) ||
@@ -6977,6 +7131,7 @@ int main(int argc, char** argv) {
         Mix_Init(MIX_INIT_OGG);
         gWindow = SDL_CreateWindow("PS5Launcher", 0, 0, SCREEN_W, SCREEN_H, SDL_WINDOW_SHOWN);
         if (gWindow) gRen = SDL_CreateRenderer(gWindow, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+        if (gRen && gIsQlaunch) qlaunchGainForeground();
         ok = gRen && plOk && R_SUCCEEDED(plGetSharedFontByType(&gFontData, PlSharedFontType_Standard));
     }
 
@@ -7019,8 +7174,17 @@ int main(int argc, char** argv) {
         gInput.init();
         Uint64 last = SDL_GetPerformanceCounter();
         const double freq = (double)SDL_GetPerformanceFrequency();
+        AppletFocusState prevFocus = appletGetFocusState();
 
         while (app.running && appletMainLoop()) {
+            if (gIsQlaunch) {
+                AppletFocusState curFocus = appletGetFocusState();
+                if (gQlaunchNeedForeground || (curFocus == AppletFocusState_InFocus && prevFocus != AppletFocusState_InFocus)) {
+                    gQlaunchNeedForeground = false;
+                    qlaunchGainForeground();
+                }
+                prevFocus = curFocus;
+            }
             Uint64 now = SDL_GetPerformanceCounter();
             float dt = clampf((float)((now - last) / freq), 0.0f, 0.1f);
             last = now;
@@ -7028,7 +7192,7 @@ int main(int argc, char** argv) {
 
             SDL_Event e;
             while (SDL_PollEvent(&e))
-                if (e.type == SDL_QUIT) app.running = false;
+                if (e.type == SDL_QUIT && !gIsQlaunch) app.running = false;
 
             gInput.update(dt);
             handleInput(gInput.down);
@@ -7092,6 +7256,6 @@ int main(int argc, char** argv) {
     if (gNifmOk) nifmExit();
     if (gPsmOk) psmExit();
     if (plOk) plExit();
-    if (romfsOk) romfsExit();
+    if (romfsOk && !gBootRomfsOk) romfsExit();
     return 0;
 }
