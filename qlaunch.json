@@ -1,6 +1,7 @@
 {
 	"name": "qlaunch",
 	"title_id": "0x0100000000001000",
+	"program_id": "0x0100000000001000",
 	"main_thread_stack_size": "0x00100000",
 	"main_thread_priority": 44,
 	"default_cpu_id": 0,
@@ -9,6 +10,11 @@
 	"pool_partition": 2,
 	"is_64_bit": true,
 	"address_space_type": 3,
+	"enable_alias_region_extra_size": false,
+	"prevent_code_reads": false,
+	"signature_key_generation": 0,
+	"system_resource_size": "0x01000000",
+	"version": "0",
 	"filesystem_access": {
 		"permissions": "0xffffffffffffffff"
 	},
