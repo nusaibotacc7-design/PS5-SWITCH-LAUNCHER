@@ -20,6 +20,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <sys/stat.h>
@@ -340,8 +341,20 @@ static void gradientQuad(float x, float y, float w, float h, SDL_Color tl, SDL_C
 static PlFontData gFontData;
 static std::map<int, TTF_Font*> gFonts;
 struct TextTex { SDL_Texture* tex; int w, h; u32 used; };
-static std::map<std::string, TextTex> gTextCache;
+static std::unordered_map<std::string, TextTex> gTextCache;
 static u32 gFrame = 0;
+
+static std::string makeTextKey(const std::string& s, int size, bool bold) {
+    std::string key;
+    key.reserve(s.size() + 6);
+    key.push_back((char)('0' + (size / 10) % 10));
+    key.push_back((char)('0' + size % 10));
+    if (size >= 100) key.push_back((char)('0' + (size / 100) % 10));
+    key.push_back(bold ? 'b' : 'n');
+    key.push_back('|');
+    key.append(s);
+    return key;
+}
 
 static TTF_Font* font(int size, bool bold) {
     int key = size * 2 + (bold ? 1 : 0);
@@ -354,40 +367,42 @@ static TTF_Font* font(int size, bool bold) {
 }
 
 static const TextTex* textTexture(const std::string& s, int size, bool bold) {
-    std::string key = format("%d%c|", size, bold ? 'b' : 'n') + s;
+    if (s.empty()) return nullptr;
+    std::string key = makeTextKey(s, size, bold);
     auto it = gTextCache.find(key);
     if (it != gTextCache.end()) {
         it->second.used = gFrame;
         return &it->second;
     }
     TTF_Font* f = font(size, bold);
-    if (!f || s.empty()) return nullptr;
+    if (!f) return nullptr;
     SDL_Surface* sf = TTF_RenderUTF8_Blended(f, s.c_str(), WHITE);
     if (!sf) return nullptr;
     TextTex t = {SDL_CreateTextureFromSurface(gRen, sf), sf->w, sf->h, gFrame};
     SDL_FreeSurface(sf);
     if (!t.tex) return nullptr;
-    if (gTextCache.size() > 300) {
+    if (gTextCache.size() > 360) {
         for (auto i = gTextCache.begin(); i != gTextCache.end();) {
-            if (gFrame - i->second.used > 120) {
+            if (gFrame - i->second.used > 180) {
                 SDL_DestroyTexture(i->second.tex);
                 i = gTextCache.erase(i);
             } else ++i;
         }
     }
-    return &(gTextCache[key] = t);
+    return &(gTextCache[std::move(key)] = t);
 }
 
 static int textWidth(const std::string& s, int size, bool bold = false) {
-    static std::map<std::string, int> cache;
-    std::string k = format("%d%c|", size, bold ? 'b' : 'n') + s;
+    if (s.empty()) return 0;
+    static std::unordered_map<std::string, int> cache;
+    std::string k = makeTextKey(s, size, bold);
     auto it = cache.find(k);
     if (it != cache.end()) return it->second;
     int w = 0, h = 0;
     TTF_Font* f = font(size, bold);
     if (f) TTF_SizeUTF8(f, s.c_str(), &w, &h);
-    if (cache.size() > 2000) cache.clear();
-    cache[k] = w;
+    if (cache.size() > 2500) cache.clear();
+    cache[std::move(k)] = w;
     return w;
 }
 
@@ -1230,10 +1245,13 @@ struct Wallpapers {
     static SDL_Surface* loadScaled(const std::string& path) {
         SDL_Surface* s = IMG_Load(path.c_str());
         if (!s) return nullptr;
-        SDL_Surface* conv = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_RGBA32, 0);
-        SDL_FreeSurface(s);
-        if (!conv || (conv->w <= 960 && conv->h <= 540)) return conv;
-        float k = std::max(960.0f / conv->w, 540.0f / conv->h);
+        SDL_Surface* conv = s;
+        if (s->format->format != SDL_PIXELFORMAT_RGBA32) {
+            conv = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_RGBA32, 0);
+            SDL_FreeSurface(s);
+        }
+        if (!conv || (conv->w <= 800 && conv->h <= 450)) return conv;
+        float k = std::max(800.0f / conv->w, 450.0f / conv->h);
         if (k >= 1.0f) return conv;
         SDL_Surface* out = SDL_CreateRGBSurfaceWithFormat(0, (int)(conv->w * k), (int)(conv->h * k), 32, SDL_PIXELFORMAT_RGBA32);
         if (!out) return conv;
@@ -4424,6 +4442,7 @@ struct Logos {
     std::map<u64, u32> itemGen;
     // somente thread principal
     std::map<u64, Entry> cache;
+    std::unordered_map<SDL_Texture*, std::pair<int, int>> dims;
 
     u32 genOf(u64 id) const {
         auto it = itemGen.find(id);
@@ -4471,6 +4490,14 @@ struct Logos {
         return true;
     }
 
+    bool getDims(SDL_Texture* tex, int& w, int& h) const {
+        auto it = dims.find(tex);
+        if (it == dims.end()) return false;
+        w = it->second.first;
+        h = it->second.second;
+        return true;
+    }
+
     void request(u64 id) {
         if (!thread || cache.count(id)) return;
         SDL_LockMutex(mtx);
@@ -4498,10 +4525,16 @@ struct Logos {
                 auto old = cache.begin();
                 for (auto i = cache.begin(); i != cache.end(); ++i)
                     if (i->second.used < old->second.used) old = i;
-                if (old->second.tex) SDL_DestroyTexture(old->second.tex);
+                if (old->second.tex) {
+                    dims.erase(old->second.tex);
+                    SDL_DestroyTexture(old->second.tex);
+                }
                 cache.erase(old);
             }
-            cache[id] = {textureFromSurface(s), gFrame};
+            int sw = s ? s->w : 0, sh = s ? s->h : 0;
+            SDL_Texture* tex = textureFromSurface(s);
+            if (tex) dims[tex] = {sw, sh};
+            cache[id] = {tex, gFrame};
         }
         if (s) SDL_FreeSurface(s);
     }
@@ -4514,7 +4547,10 @@ struct Logos {
         }
         auto it = cache.find(id);
         if (it == cache.end()) return;
-        if (it->second.tex) SDL_DestroyTexture(it->second.tex);
+        if (it->second.tex) {
+            dims.erase(it->second.tex);
+            SDL_DestroyTexture(it->second.tex);
+        }
         cache.erase(it);
     }
 
@@ -5609,8 +5645,11 @@ static void update(float dt) {
     }
     pollJob();
     gDiscord.poll(app.discordOpen);
-    gLogos.poll();
-    if (app.screen == SCR_HOME && gTheme == 0 && !app.grid && current()) {
+    Item* g = current();
+    if (g) app.selTime += dt;
+    // Adia upload/descarte de texturas e leitura em SD enquanto o usuario rola rapido
+    if (app.selTime >= 0.16f) gLogos.poll();
+    if (app.screen == SCR_HOME && gTheme == 0 && !app.grid && g && app.selTime > 0.22f) {
         // carrega o logo atual e depois os vizinhos, um de cada vez
         const int order[3] = {app.game, app.game + 1, app.game - 1};
         for (int i : order) {
@@ -5622,16 +5661,14 @@ static void update(float dt) {
             }
         }
     }
-    gWalls.poll(app.bgCur, app.bgPrev);
-    Item* g = current();
+    if (app.selTime >= 0.20f) gWalls.poll(app.bgCur, app.bgPrev);
     SDL_Texture* want = nullptr;
     if (g) {
-        app.selTime += dt;
         // espera a selecao estabilizar antes de buscar
         if (app.screen == SCR_HOME && gTheme != 1 && app.selTime > 0.35f) gWalls.request(g->id);
         want = gWalls.get(g->id);
-        // mantem o fundo anterior enquanto o novo carrega (evita o "pisca")
-        if (!want) want = (app.bgCur && app.selTime < 0.5f && !gWalls.failedAt.count(g->id)) ? app.bgCur : g->blur;
+        // mantem o fundo anterior enquanto o novo carrega (evita pisca e duplo fade pesado)
+        if (!want) want = (app.bgCur && app.selTime < 0.70f && !gWalls.failedAt.count(g->id)) ? app.bgCur : g->blur;
     }
     if (want != app.bgCur) {
         app.bgPrev = app.bgCur;
@@ -5929,7 +5966,8 @@ static std::string playTime(const Item& g) {
 
 static void drawFit(SDL_Texture* t, SDL_FRect box, int alpha) {
     int w = 1, h = 1;
-    SDL_QueryTexture(t, nullptr, nullptr, &w, &h);
+    if (!gLogos.getDims(t, w, h)) SDL_QueryTexture(t, nullptr, nullptr, &w, &h);
+    if (w <= 0 || h <= 0) return;
     float z = std::min(box.w / w, box.h / h);
     SDL_FRect d = {box.x, box.y + box.h - h * z, w * z, h * z};
     SDL_SetTextureAlphaMod(t, alpha);
@@ -5943,11 +5981,19 @@ static void renderDetails() {
     float in = clampf(app.selTime * 3.5f, 0.15f, 1);
 
     if (g.kind == K_LIBRARY) return;
+    static u64 cachedId = 0;
+    static std::string cachedTitle40, cachedPub16, cachedHex;
+    if (cachedId != g.id) {
+        cachedId = g.id;
+        cachedTitle40 = ellipsize(g.name, 40, true, 620);
+        cachedPub16 = ellipsize(g.publisher, 16, false, 380);
+        cachedHex = g.kind == K_BREW ? std::string("Homebrew") : "Title ID: " + titleHex(g.id);
+    }
     SDL_Texture* logo = nullptr;
     bool known = gLogos.get(g.id, logo);
     SDL_FRect box = {64, 330 + shift, 420, 150};
     if (logo) drawFit(logo, box, 255);
-    else if (!known) drawText(ellipsize(g.name, 40, true, 620), box.x, box.y + 90, 40, WHITE, 0, true);
+    else if (!known) drawText(cachedTitle40, box.x, box.y + 90, 40, WHITE, 0, true);
     else if (g.icon) {
         SDL_FRect uv = (g.iconW > 0 && g.iconH > 0) ? coverUVDims(g.iconW, g.iconH, 136, 136) : coverUV(g.icon, 136, 136);
         fillRounded({box.x, box.y + 14, 136, 136}, 18, rgba(255, 255, 255, (int)(255 * in)), g.icon, uv);
@@ -5971,8 +6017,8 @@ static void renderDetails() {
     renderCard(c1, app.focus == FOCUS_CARDS && app.cardSel == 0, "Sua atividade");
     std::string pt = app.selTime > 0.25f ? playTime(g) : "";
     drawText(!pt.empty() ? pt : std::string("Sem registro"), c1.x + 20, c1.y + 54, 18, rgba(220, 224, 240, 230));
-    drawText(ellipsize(g.publisher, 16, false, 380), c1.x + 20, c1.y + 82, 16, rgba(180, 188, 210, 220));
-    drawText(g.kind == K_BREW ? std::string("Homebrew") : "Title ID: " + titleHex(g.id), c1.x + 20, c1.y + 108, 16, rgba(180, 188, 210, 220));
+    drawText(cachedPub16, c1.x + 20, c1.y + 82, 16, rgba(180, 188, 210, 220));
+    drawText(cachedHex, c1.x + 20, c1.y + 108, 16, rgba(180, 188, 210, 220));
 
     renderCard(c2, app.focus == FOCUS_CARDS && app.cardSel == 1, "Galeria & Capturas");
     if (app.bgCur) {
@@ -6004,7 +6050,13 @@ static void renderGrid() {
     SDL_FRect h = {x0 + app.hx * step - 6, y0 + app.hy * step - 6, 162, 162};
     glowBorder(h, gTheme == 1 ? 6 : 22, 1.0f);
     drawCard(*current(), h, gTheme == 1 ? 6 : 22, 1.0f);
-    drawText(ellipsize(current()->name, 26, true, 900), SCREEN_W / 2, 620, 26, WHITE, 1, true);
+    static u64 lastGridId = 0;
+    static std::string lastGridName;
+    if (lastGridId != current()->id) {
+        lastGridId = current()->id;
+        lastGridName = ellipsize(current()->name, 26, true, 900);
+    }
+    drawText(lastGridName, SCREEN_W / 2, 620, 26, WHITE, 1, true);
     drawHints({{GLYPH_A, "Abrir"}, {GLYPH_X, "Opções"}, {GLYPH_ZL, "Discord"}, {GLYPH_Y, "Voltar"}});
 }
 
@@ -6030,7 +6082,12 @@ static void renderTopPS4() {
         else if (i == 5) iconGear(x, y, WHITE);
         else iconPower(x, y, WHITE);
     }
-    drawText(ellipsize(gProfiles[app.activeProfile].name, 18, false, 220), 48, 28, 18, WHITE);
+    static std::string rawPname, ellPname;
+    if (rawPname != gProfiles[app.activeProfile].name) {
+        rawPname = gProfiles[app.activeProfile].name;
+        ellPname = ellipsize(rawPname, 18, false, 220);
+    }
+    drawText(ellPname, 48, 28, 18, WHITE);
     drawText(clockText(), SCREEN_W - 48, 28, 22, WHITE, 2);
     if (gPsmOk) {
         drawText(format("%u%%", cachedBatteryPct()), SCREEN_W - 126, 30, 19, WHITE, 2);
@@ -6150,11 +6207,16 @@ static std::vector<std::string> wrapTextLines(const std::string& text, int size,
 static void renderModernTop() {
     // Topo esquerdo: avatar circular + nome + badge NSW + horas totais
     drawAvatar(gProfiles[app.activeProfile], 72, 46, 21);
-    std::string pname = ellipsize(gProfiles[app.activeProfile].name, 19, true, 185);
-    drawText(pname, 106, 24, 19, WHITE, 0, true, false);
-    float nw = textWidth(pname, 19, true);
-    fillRounded({114 + nw, 27, 46, 18}, 4, rgba(242, 246, 250, 238));
-    drawText("NSW", 137 + nw, 27, 13, rgba(16, 24, 30, 255), 1, true, false);
+    static std::string rawModName, ellModName;
+    static float modNameW = 0;
+    if (rawModName != gProfiles[app.activeProfile].name) {
+        rawModName = gProfiles[app.activeProfile].name;
+        ellModName = ellipsize(rawModName, 19, true, 185);
+        modNameW = (float)textWidth(ellModName, 19, true);
+    }
+    drawText(ellModName, 106, 24, 19, WHITE, 0, true, false);
+    fillRounded({114 + modNameW, 27, 46, 18}, 4, rgba(242, 246, 250, 238));
+    drawText("NSW", 137 + modNameW, 27, 13, rgba(16, 24, 30, 255), 1, true, false);
     drawText(totalPlayTimeStr(), 106, 48, 15, rgba(215, 226, 232, 225), 0, false, false);
 
     // Centro superior: 5 icones circulares translucidos (42x42px)
@@ -6213,11 +6275,16 @@ static void renderModern() {
             strokeRounded({sr.x - 2, sr.y - 2, sr.w + 4, sr.h + 4}, 12.0f, 1.5f, rgba(255, 255, 255, 110));
         }
         drawCard(g, sr, 10.0f, 1.0f);
-        // Barra inferior com nome completo do jogo dentro do card selecionado
-        std::vector<std::string> nmLines = wrapTextLines(g.name, 16, true, (int)selSz - 18);
-        if (nmLines.size() > 2) {
-            nmLines.resize(2);
-            nmLines[1] = ellipsize(nmLines[1], 16, true, (int)selSz - 22);
+        // Barra inferior com nome completo do jogo dentro do card selecionado (cacheado)
+        static u64 cachedModId = 0;
+        static std::vector<std::string> nmLines;
+        if (cachedModId != g.id) {
+            cachedModId = g.id;
+            nmLines = wrapTextLines(g.name, 16, true, (int)selSz - 18);
+            if (nmLines.size() > 2) {
+                nmLines.resize(2);
+                nmLines[1] = ellipsize(nmLines[1], 16, true, (int)selSz - 22);
+            }
         }
         float barH = nmLines.size() > 1 ? 48.0f : 34.0f;
         fillRounded({sr.x, sr.y + sr.h - barH, sr.w, barH}, 8.0f, rgba(10, 14, 18, 224));
@@ -6763,7 +6830,7 @@ static void renderLock() {
         SDL_SetRenderDrawColor(gRen, 0, 0, 0, 74);
         SDL_FRect topBar = {0, 0, (float)SCREEN_W, 56.0f};
         SDL_RenderFillRectF(gRen, &topBar);
-        hLine(0, SCREEN_W, 56.0f, rgba(255, 255, 255, 38));
+        hLine(0, SCREEN_W, 56.0f, 1.0f, rgba(255, 255, 255, 38));
         drawText("Nintendo Switch", 36, 17, 19, rgba(232, 238, 250, 225), 0, false, false);
         if (gPsmOk) drawText(format("%u%%", cachedBatteryPct()), SCREEN_W - 140, 17, 18, rgba(235, 240, 250, 230), 2, false, false);
         drawText(clockText(), SCREEN_W - 36, 17, 19, WHITE, 2, false, false);
@@ -6810,7 +6877,7 @@ static void renderLock() {
             SDL_RenderFillRectF(gRen, &lr);
         }
         for (float gy = 0; gy < SCREEN_H; gy += 64.0f)
-            hLine(0, SCREEN_W, gy, rgba(42, 215, 160, 14));
+            hLine(0, SCREEN_W, gy, 1.0f, rgba(42, 215, 160, 14));
         glow(240, 160, 560, 420, rgba(32, 200, 145, (int)(36 + 22 * pulse)));
         glow(1040, 560, 560, 420, rgba(24, 155, 205, (int)(32 + 18 * pulse)));
 
