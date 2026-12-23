@@ -62,6 +62,13 @@ static u32               gPlayTimeGen = 0;
 static AppletType        gAppletType = AppletType_Application;
 static bool              gBootAsQlaunch = false;
 static bool              gBootRomfsOk = false;
+static bool              gBootFsMounted = false;
+static bool              gBootFsOk = false;
+static bool              gBootTimeOk = false;
+static bool              gBootHidOk = false;
+static bool              gBootAppletOk = false;
+static bool              gBootWinOk = false;
+static bool              gBootSmOk = false;
 static bool              gIsQlaunch = false;
 static bool              gQlaunchNeedForeground = false;
 static AppletApplication gRunningApp = {};
@@ -69,8 +76,13 @@ static bool              gHasRunningApp = false;
 static u64               gRunningAppId = 0;
 static std::string       gRunningAppName;
 
+enum PowerExitAction { PWR_NONE = 0, PWR_REBOOT_HEKATE, PWR_SHUTDOWN };
+static PowerExitAction   gPowerExit = PWR_NONE;
+
 static void qlaunchGainForeground() {
     if (!gIsQlaunch) return;
+    appletSetHandlesRequestToDisplay(false);
+    appletApproveToDisplay();
     appletLoadAndApplyIdlePolicySettings();
     appletUnlockForeground();
     appletRequestToGetForeground();
@@ -97,6 +109,7 @@ extern "C" {
         rc = smInitialize();
         if (R_FAILED(rc))
             diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_SM));
+        gBootSmOk = true;
 
         if (hosversionGet() == 0) {
             rc = setsysInitialize();
@@ -110,49 +123,91 @@ extern "C" {
         }
 
         rc = appletInitialize();
+        if (R_FAILED(rc) && !gBootAsQlaunch && envIsNso()) {
+            __nx_applet_type = AppletType_SystemApplet;
+            rc = appletInitialize();
+            if (R_SUCCEEDED(rc)) gBootAsQlaunch = true;
+        }
         if (R_FAILED(rc))
             diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_AM));
+        gBootAppletOk = true;
+
+        if (gBootAsQlaunch || appletGetAppletType() == AppletType_SystemApplet) {
+            gBootAsQlaunch = true;
+            appletSetHandlesRequestToDisplay(false);
+            appletApproveToDisplay();
+            appletLoadAndApplyIdlePolicySettings();
+            appletUnlockForeground();
+            appletRequestToGetForeground();
+        }
 
         if (__nx_applet_type != AppletType_None) {
             rc = hidInitialize();
             if (R_FAILED(rc))
                 diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_HID));
+            gBootHidOk = true;
         }
 
         rc = timeInitialize();
         if (R_FAILED(rc))
             diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_Time));
+        gBootTimeOk = true;
         __libnx_init_time();
 
         rc = fsInitialize();
         if (R_FAILED(rc))
             diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_InitFail_FS));
+        gBootFsOk = true;
         fsdevMountSdmc();
+        gBootFsMounted = true;
         __libnx_init_cwd();
 
         if (gBootAsQlaunch) {
             gBootRomfsOk = R_SUCCEEDED(romfsInit());
         }
 
-        if (&__nx_win_init)
+        if (&__nx_win_init) {
             __nx_win_init();
+            gBootWinOk = true;
+        }
         if (&userAppInit)
             userAppInit();
     }
 
     void __appExit(void) {
         if (&userAppExit) userAppExit();
-        if (&__nx_win_exit) __nx_win_exit();
+        if (gBootWinOk && &__nx_win_exit) {
+            __nx_win_exit();
+            gBootWinOk = false;
+        }
         if (gBootRomfsOk) {
             romfsExit();
             gBootRomfsOk = false;
         }
-        fsdevUnmountAll();
-        fsExit();
-        timeExit();
-        hidExit();
-        appletExit();
-        smExit();
+        if (gBootFsMounted) {
+            fsdevUnmountAll();
+            gBootFsMounted = false;
+        }
+        if (gBootFsOk) {
+            fsExit();
+            gBootFsOk = false;
+        }
+        if (gBootTimeOk) {
+            timeExit();
+            gBootTimeOk = false;
+        }
+        if (gBootHidOk) {
+            hidExit();
+            gBootHidOk = false;
+        }
+        if (gBootAppletOk) {
+            appletExit();
+            gBootAppletOk = false;
+        }
+        if (gBootSmOk) {
+            smExit();
+            gBootSmOk = false;
+        }
     }
 }
 static u32           gBatteryNext = 0;
@@ -2985,6 +3040,9 @@ struct CurlWs {
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, cancelCb);
+        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, cancel);
         if (curl_easy_perform(curl) != CURLE_OK) { close(); return false; }
 
         uint8_t kb[16];
@@ -3941,12 +3999,31 @@ static void amsBpcExit() {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 static Result amsBpcSetRebootPayload(const void* src, size_t size) {
-    return serviceDispatch(&gAmsBpcSrv, 65001,
+    Result rc = serviceDispatch(&gAmsBpcSrv, 65001,
         .buffer_attrs = { SfBufferAttr_In | SfBufferAttr_HipcMapAlias },
         .buffers = { { src, size } },
     );
+    if (R_FAILED(rc)) {
+        rc = serviceDispatch(&gAmsBpcSrv, 0,
+            .buffer_attrs = { SfBufferAttr_In | SfBufferAttr_HipcMapAlias },
+            .buffers = { { src, size } },
+        );
+    }
+    return rc;
 }
 #pragma GCC diagnostic pop
+
+static void renderPowerBanner(const std::string& title, const std::string& sub) {
+    if (!gRen) return;
+    SDL_SetRenderDrawColor(gRen, 8, 12, 20, 255);
+    SDL_RenderClear(gRen);
+    SDL_FRect card = {SCREEN_W * 0.5f - 320.0f, SCREEN_H * 0.5f - 78.0f, 640.0f, 156.0f};
+    fillRounded(card, 20.0f, rgba(16, 22, 36, 245));
+    strokeRounded(card, 20.0f, 1.5f, rgba(105, 165, 255, 175));
+    drawText(title, SCREEN_W * 0.5f, SCREEN_H * 0.5f - 34.0f, 25, WHITE, 1, true, false);
+    drawText(sub, SCREEN_W * 0.5f, SCREEN_H * 0.5f + 12.0f, 18, rgba(185, 202, 232, 220), 1, false, false);
+    SDL_RenderPresent(gRen);
+}
 
 static void rebootToHekate() {
     const char* paths[2] = {
@@ -3971,33 +4048,80 @@ static void rebootToHekate() {
         }
     }
 
-    Result rc = MAKERESULT(Module_Libnx, 1);
+    // Garante flush e desmontagem segura do SD antes da troca de energia
+    if (gBootFsMounted) {
+        fsdevUnmountAll();
+        gBootFsMounted = false;
+    }
+
+    Result spsmInitRc = spsmInitialize();
     if (loaded) {
-        rc = amsBpcInitialize();
-        if (R_SUCCEEDED(rc)) {
-            rc = amsBpcSetRebootPayload(payload.data(), payload.size());
+        if (R_SUCCEEDED(amsBpcInitialize())) {
+            amsBpcSetRebootPayload(payload.data(), payload.size());
             amsBpcExit();
-            if (R_SUCCEEDED(rc)) {
-                rc = spsmInitialize();
-                if (R_SUCCEEDED(rc)) {
-                    rc = spsmShutdown(true);
-                    spsmExit();
-                    if (R_SUCCEEDED(rc)) return;
-                }
-            }
         }
     }
 
-    rc = bpcInitialize();
-    if (R_SUCCEEDED(rc)) {
-        rc = bpcRebootSystem();
-        bpcExit();
+    // Encerra HID e Applet antes de spsmShutdown para evitar travamento aguardando saída do app
+    if (gBootWinOk && &__nx_win_exit) {
+        __nx_win_exit();
+        gBootWinOk = false;
     }
-    if (R_FAILED(rc) && R_SUCCEEDED(spsmInitialize())) {
+    if (gBootHidOk) {
+        hidExit();
+        gBootHidOk = false;
+    }
+    if (gBootAppletOk) {
+        appletExit();
+        gBootAppletOk = false;
+    }
+
+    Result rc = MAKERESULT(Module_Libnx, 1);
+    if (R_SUCCEEDED(spsmInitRc)) {
         rc = spsmShutdown(true);
         spsmExit();
+        if (R_SUCCEEDED(rc)) return;
     }
-    if (R_FAILED(rc)) app.showToast(format("Reinício indisponível (0x%X)", rc));
+
+    if (R_SUCCEEDED(bpcInitialize())) {
+        bpcRebootSystem();
+        bpcExit();
+    }
+}
+
+static void performPowerExit(PowerExitAction act) {
+    if (act == PWR_REBOOT_HEKATE) {
+        rebootToHekate();
+        return;
+    }
+    if (act == PWR_SHUTDOWN) {
+        if (gBootFsMounted) {
+            fsdevUnmountAll();
+            gBootFsMounted = false;
+        }
+        Result spsmInitRc = spsmInitialize();
+        if (gBootWinOk && &__nx_win_exit) {
+            __nx_win_exit();
+            gBootWinOk = false;
+        }
+        if (gBootHidOk) {
+            hidExit();
+            gBootHidOk = false;
+        }
+        if (gBootAppletOk) {
+            appletExit();
+            gBootAppletOk = false;
+        }
+        Result rc = MAKERESULT(Module_Libnx, 1);
+        if (R_SUCCEEDED(spsmInitRc)) {
+            rc = spsmShutdown(false);
+            spsmExit();
+        }
+        if (R_FAILED(rc) && R_SUCCEEDED(bpcInitialize())) {
+            bpcShutdownSystem();
+            bpcExit();
+        }
+    }
 }
 
 static void openPowerMenu() {
@@ -5171,7 +5295,9 @@ static void runAction(Action a, int arg) {
             });
             break;
         case ACT_REBOOT:
-            rebootToHekate();
+            renderPowerBanner("Reiniciando para o Hekate...", "Encerrando interface e aplicando payload...");
+            gPowerExit = PWR_REBOOT_HEKATE;
+            app.running = false;
             break;
         case ACT_PAYLOAD_ASK:
             openMenu("Reiniciar (Hekate)?", {
@@ -5182,7 +5308,9 @@ static void runAction(Action a, int arg) {
             });
             break;
         case ACT_PAYLOAD:
-            rebootToHekate();
+            renderPowerBanner("Reiniciando para o Hekate...", "Encerrando interface e aplicando payload...");
+            gPowerExit = PWR_REBOOT_HEKATE;
+            app.running = false;
             break;
         case ACT_SHUTDOWN_ASK:
             openMenu("Desligar console?", {"O Nintendo Switch será desligado."}, {
@@ -5190,13 +5318,11 @@ static void runAction(Action a, int arg) {
                 {"Cancelar", ACT_SET_SYS}
             });
             break;
-        case ACT_SHUTDOWN: {
-            Result rc = spsmInitialize();
-            if (R_SUCCEEDED(rc)) { rc = spsmShutdown(false); spsmExit(); }
-            if (R_FAILED(rc) && R_SUCCEEDED(bpcInitialize())) { rc = bpcShutdownSystem(); bpcExit(); }
-            if (R_FAILED(rc)) app.showToast(format("Desligamento negado (0x%X)", rc));
+        case ACT_SHUTDOWN:
+            renderPowerBanner("Desligando o Nintendo Switch...", "Encerrando processos com segurança...");
+            gPowerExit = PWR_SHUTDOWN;
+            app.running = false;
             break;
-        }
         case ACT_COVER:
         case ACT_LOGO:
         case ACT_BACKGROUND:
@@ -5273,6 +5399,9 @@ static void runAction(Action a, int arg) {
         }
         case ACT_QHOME_DO: {
             bool enable = (arg != 0);
+            renderPowerBanner(enable ? "Ativando Menu HOME Padrão..." : "Restaurando Menu HOME Original...",
+                              enable ? "Copiando exefs.nsp para /atmosphere/contents/0100000000001000..."
+                                     : "Removendo substituição do cartão SD...");
             if (enable) {
                 std::string err;
                 if (!enableHomeMenu(err)) {
@@ -5283,8 +5412,9 @@ static void runAction(Action a, int arg) {
             } else {
                 disableHomeMenu();
             }
-            rebootToHekate();
-            openSettings(0);
+            renderPowerBanner("Reiniciando para o Hekate...", "Finalizando processos e gravando cartão SD...");
+            gPowerExit = PWR_REBOOT_HEKATE;
+            app.running = false;
             break;
         }
         case ACT_APP_RESUME:
@@ -7070,10 +7200,16 @@ static void renderLock() {
 }
 
 static void onApplet(AppletHookType hook, void*) {
-    if (hook == AppletHookType_OnFocusState || hook == AppletHookType_RequestToDisplay) {
+    if (hook == AppletHookType_RequestToDisplay) {
+        appletApproveToDisplay();
+        if (gIsQlaunch) gQlaunchNeedForeground = true;
+    } else if (hook == AppletHookType_OnFocusState) {
         if (gIsQlaunch) gQlaunchNeedForeground = true;
     } else if (hook == AppletHookType_OnResume) {
-        if (gIsQlaunch) gQlaunchNeedForeground = true;
+        if (gIsQlaunch) {
+            appletApproveToDisplay();
+            gQlaunchNeedForeground = true;
+        }
         if (app.screen == SCR_HOME) {
             app.locked = true;
             app.fade = 1.0f;
@@ -7129,13 +7265,15 @@ int main(int argc, char** argv) {
         gWebpOk = (imgFlags & IMG_INIT_WEBP) != 0;
         TTF_Init();
         Mix_Init(MIX_INIT_OGG);
-        gWindow = SDL_CreateWindow("PS5Launcher", 0, 0, SCREEN_W, SCREEN_H, SDL_WINDOW_SHOWN);
+        gWindow = SDL_CreateWindow("PS5Launcher", 0, 0, SCREEN_W, SCREEN_H, SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN);
         if (gWindow) gRen = SDL_CreateRenderer(gWindow, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
         if (gRen && gIsQlaunch) qlaunchGainForeground();
         ok = gRen && plOk && R_SUCCEEDED(plGetSharedFontByType(&gFontData, PlSharedFontType_Standard));
     }
 
     if (ok) {
+        static AppletHookCookie cookie;
+        appletHook(&cookie, onApplet, nullptr);
         SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_BLEND);
         srand((unsigned)time(nullptr));
         PlFontData ext;
@@ -7165,13 +7303,12 @@ int main(int argc, char** argv) {
         loadConfig();
         gAudio.init();
         gLogos.init();
-        static AppletHookCookie cookie;
-        appletHook(&cookie, onApplet, nullptr);
         gWalls.init(curlOk);
         gDiscord.init(curlOk);
 
         app.locked = false;
         gInput.init();
+        if (gIsQlaunch) qlaunchGainForeground();
         Uint64 last = SDL_GetPerformanceCounter();
         const double freq = (double)SDL_GetPerformanceFrequency();
         AppletFocusState prevFocus = appletGetFocusState();
@@ -7196,6 +7333,7 @@ int main(int argc, char** argv) {
 
             gInput.update(dt);
             handleInput(gInput.down);
+            if (!app.running) break;
             update(dt);
 
             SDL_SetRenderDrawColor(gRen, 0, 0, 0, 255);
@@ -7207,7 +7345,6 @@ int main(int argc, char** argv) {
                 renderOverlays();
             }
             SDL_RenderPresent(gRen);
-
         }
     }
 
@@ -7257,5 +7394,7 @@ int main(int argc, char** argv) {
     if (gPsmOk) psmExit();
     if (plOk) plExit();
     if (romfsOk && !gBootRomfsOk) romfsExit();
+
+    if (gPowerExit != PWR_NONE) performPowerExit(gPowerExit);
     return 0;
 }
