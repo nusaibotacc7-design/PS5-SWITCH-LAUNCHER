@@ -1,78 +1,60 @@
-#---------------------------------------------------------------------------------
 .SUFFIXES:
-#---------------------------------------------------------------------------------
 
 ifeq ($(strip $(DEVKITPRO)),)
-$(error "Please set DEVKITPRO in your environment. export DEVKITPRO=<path to>/devkitpro")
+$(error "DEVKITPRO nao definido")
 endif
 
 TOPDIR ?= $(CURDIR)
 include $(DEVKITPRO)/libnx/switch_rules
 
-TARGET		:=	PS5Launcher
-BUILD		:=	build
-SOURCES		:=	source
-DATA		:=	data
-INCLUDES	:=	include
-ROMFS		:=	romfs
+TARGET      := PS5Launcher
+BUILD       := build
+SOURCES     := source
+INCLUDES    := include
+ROMFS       := romfs
 
-ARCH		:=	-march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
+APP_TITLE   := PS5Launcher
+APP_AUTHOR  := Homebrew
+APP_VERSION := 1.0.0
 
-PKG_CFLAGS	:=	$(shell $(PORTLIBS)/bin/aarch64-none-elf-pkg-config --cflags SDL2_mixer SDL2_image SDL2_ttf sdl2)
-PKG_LIBS	:=	$(shell $(PORTLIBS)/bin/aarch64-none-elf-pkg-config --libs SDL2_mixer SDL2_image SDL2_ttf sdl2)
+PKGCONF := $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config
+PKGS    := SDL2_mixer SDL2_image SDL2_ttf sdl2 libcurl
 
-CFLAGS		:=	-g -Wall -O2 -ffunction-sections $(ARCH) $(DEFINES) $(PKG_CFLAGS)
-CFLAGS		+=	$(INCLUDE) -D__SWITCH__
+ARCH     := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
+CFLAGS   := -g -Wall -O2 -ffunction-sections $(ARCH) $(INCLUDE) -D__SWITCH__ $(shell $(PKGCONF) --cflags $(PKGS))
+CXXFLAGS := $(CFLAGS) -std=gnu++17 -fno-rtti -fno-exceptions
+ASFLAGS  := -g $(ARCH)
+LDFLAGS   = -specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-CXXFLAGS	:=	$(CFLAGS) -fno-rtti -fno-exceptions
+LIBS     := $(shell $(PKGCONF) --libs $(PKGS)) -lz -lnx -lm
+LIBDIRS  := $(PORTLIBS) $(LIBNX)
 
-ASFLAGS		:=	-g $(ARCH)
-LDFLAGS		=	-specs=$(DEVKITPRO)/libnx/switch.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
-
-LIBS += $(shell $(DEVKITPRO)/portlibs/switch/bin/aarch64-none-elf-pkg-config --libs libcurl) -lz -lnx
-
-LIBDIRS		:=	$(PORTLIBS) $(LIBNX)
+ifeq ($(findstring -lcurl,$(LIBS)),)
+$(error pkg-config falhou: verifique os pacotes $(PKGS))
+endif
 
 ifneq ($(BUILD),$(notdir $(CURDIR)))
 
-export OUTPUT	:=	$(CURDIR)/$(TARGET)
-export TOPDIR	:=	$(CURDIR)
+export OUTPUT  := $(CURDIR)/$(TARGET)
+export TOPDIR  := $(CURDIR)
+export VPATH   := $(foreach dir,$(SOURCES),$(CURDIR)/$(dir))
+export DEPSDIR := $(CURDIR)/$(BUILD)
 
-export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
-			$(foreach dir,$(DATA),$(CURDIR)/$(dir))
+CPPFILES := $(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
 
-export DEPSDIR	:=	$(CURDIR)/$(BUILD)
-
-CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
-CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
-SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
-BINFILES	:=	$(foreach dir,$(DATA),$(notdir $(wildcard $(dir)/*.*)))
-
-ifeq ($(strip $(CPPFILES)),)
-	export LD	:=	$(CC)
+export LD           := $(CXX)
+export OFILES       := $(CPPFILES:.cpp=.o)
+export INCLUDE      := $(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
+                       $(foreach dir,$(LIBDIRS),-I$(dir)/include) \
+                       -I$(CURDIR)/$(BUILD)
+export LIBPATHS     := $(foreach dir,$(LIBDIRS),-L$(dir)/lib)
+export APP_ICON     :=
+ifneq ($(wildcard $(TOPDIR)/icon.jpg),)
+export APP_ICON     := $(TOPDIR)/icon.jpg
 else
-	export LD	:=	$(CXX)
+export APP_ICON     := $(LIBNX)/default_icon.jpg
 endif
-
-export OFILES_BIN	:=	$(addsuffix .o,$(BINFILES))
-export OFILES_SRC	:=	$(CPPFILES:.cpp=.o) $(CFILES:.c=.o) $(SFILES:.s=.o)
-export OFILES 	:=	$(OFILES_BIN) $(OFILES_SRC)
-
-export HFILES_BIN	:=	$(addsuffix .h,$(subst .,_,$(BINFILES)))
-
-export INCLUDE	:=	$(foreach dir,$(INCLUDES),-I$(CURDIR)/$(dir)) \
-			$(foreach dir,$(LIBDIRS),-I$(dir)/include) \
-			-I$(CURDIR)/$(BUILD)
-
-export LIBPATHS	:=	$(foreach dir,$(LIBDIRS),-L$(dir)/lib)
-
-export BUILD_EXEFS_SRC := $(TOPDIR)/$(EXEFS_SRC)
-
-ifneq ($(strip $(ROMFS)),)
-	export ROMFS_DIR := $(CURDIR)/$(ROMFS)
-endif
-
-export NACP	:=	$(OUTPUT).nacp
+export NROFLAGS     := --icon=$(APP_ICON) --nacp=$(CURDIR)/$(TARGET).nacp --romfsdir=$(CURDIR)/$(ROMFS)
 
 .PHONY: $(BUILD) clean all
 
@@ -83,26 +65,17 @@ $(BUILD):
 	@$(MAKE) --no-print-directory -C $(BUILD) -f $(CURDIR)/Makefile
 
 clean:
-	@echo clean ...
-	@rm -fr $(BUILD) $(TARGET).nro $(TARGET).nacp $(TARGET).elf
+	@rm -rf $(BUILD) $(TARGET).nro $(TARGET).nacp $(TARGET).elf
 
 else
-.PHONY:	all
 
-DEPENDS	:=	$(OFILES:.o=.d)
+.PHONY: all
 
-all	:	$(OUTPUT).nro
+all: $(OUTPUT).nro
 
-$(OUTPUT).nro	:	$(OUTPUT).elf $(NACP)
+$(OUTPUT).nro: $(OUTPUT).elf $(OUTPUT).nacp
+$(OUTPUT).elf: $(OFILES)
 
-$(OUTPUT).elf	:	$(OFILES)
-
-$(OFILES_SRC)	: $(HFILES_BIN)
-
-%.bin.o	%_bin.h :	%.bin
-	@echo $(notdir $<)
-	@$(bin2o)
-
--include $(DEPENDS)
+-include $(DEPSDIR)/*.d
 
 endif
