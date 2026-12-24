@@ -21,11 +21,12 @@ jobs:
           make -j2
       - name: Check packaged HOME metadata and regression cases
         run: python3 tests/resources.py PS5Launcher.nro
+      - name: Montar pasta da HOME
+        run: |
+          python3 tools/package.py
+          python3 -m zipfile -e PS5Launcher-Switch.zip dist
       - uses: actions/upload-artifact@v6
         with:
-          name: PS5Launcher-1.0.6
-          path: |
-            PS5Launcher.nro
-            build/home.elf
-            exefs.nsp
+          name: PS5Launcher-HOME
+          path: dist/
           if-no-files-found: error
