@@ -1,0 +1,31 @@
+name: PS5Launcher Switch
+on:
+  push:
+    branches: [main, master, switch/ps5launcher-test-20261223]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container: devkitpro/devkita64:latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build launcher
+        shell: bash
+        run: |
+          source /etc/profile.d/devkit-env.sh
+          make -j2
+      - name: Check packaged HOME metadata and regression cases
+        run: python3 tests/resources.py PS5Launcher.nro
+      - uses: actions/upload-artifact@v6
+        with:
+          name: PS5Launcher-1.0.6
+          path: |
+            PS5Launcher.nro
+            build/home.elf
+            exefs.nsp
+          if-no-files-found: error
