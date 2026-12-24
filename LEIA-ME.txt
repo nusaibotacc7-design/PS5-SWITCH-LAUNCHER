@@ -1,0 +1,79 @@
+PS5Launcher 1.0.6 | Teste experimental para Switch com Atmosphère
+
+Para trocar a versão 1.0.5 pela 1.0.6 sem abrir o hbmenu, siga TROCA-SEGURA.txt.
+
+O áudio do HOME começa pausado. Leia TROCA-SEGURA.txt antes de ativá-lo.
+
+1. ANTES DE COMEÇAR
+Tenha um leitor de microSD e um computador disponível para recuperar o cartão
+mesmo que o HOME deixe de abrir. Use de preferência uma emuMMC de teste.
+A pasta atmosphere pode ser compartilhada com a sysMMC em CFW.
+Não troque o HOME se você não souber voltar ao Hekate ou acessar o SD.
+
+Com o console desligado, copie para uma pasta datada no PC os diretórios do SD
+que existirem. Guarde também uma cópia do restante do cartão, se possível.
+
+  atmosphere/contents/0100000000001000/
+  atmosphere/ps5launcher-disabled/
+  atmosphere/ps5launcher-stage/
+  switch/ps5-launcher/
+  switch/PS5Launcher/
+  atmosphere/config/
+  bootloader/
+  emuMMC/emummc.ini
+
+Anote se 0100000000001000 não existia. Não crie essa pasta para o teste.
+Se ela já existir, preserve-a. Pode conter um tema ou outro HOME.
+O instalador recusa conflito. Não misture substituições.
+
+Se a emuMMC usa partição, a cópia dos arquivos visíveis não inclui essa partição.
+Para uma cópia completa dela, use Hekate > Tools > Backup eMMC, ative
+SD EmuMMC Raw Partition e faça SD emuMMC BOOT0 & BOOT1 e SD emuMMC RAW GPP.
+Confira o resultado e copie backup/<id>/emummc para o PC. Não formate partições.
+Referência https://switch.hacks.guide/extras/transfer_sd
+Não use Restore eMMC para desfazer a instalação deste launcher.
+
+2. TESTAR COMO APLICATIVO
+Leia TROCA-SEGURA.txt. Extraia o ZIP de instalação no PC. Copie o conteúdo de SDCard para a raiz do SD.
+O caminho final é /switch/PS5Launcher/PS5Launcher.nro.
+Não copie a pasta SDCard inteira. Não instale exefs.nsp com um gerenciador de jogos.
+Se o NRO anterior existir, guarde-o antes da cópia.
+Ejete o cartão, recoloque no console desligado e inicie o Atmosphère.
+Na configuração padrão do Atmosphère, segure R ao abrir um jogo instalado,
+inclusive durante a escolha do usuário, até abrir o hbmenu. Execute PS5Launcher.
+Confira perfis, biblioteca, navegação e temas. Pressione + para sair.
+Se houver falha, pare aqui. O log do NRO é /switch/ps5-launcher/nro-106.log.
+Copie o log antes de abrir de novo. O HOME grava home-106.log separadamente.
+O login do Discord foi desativado nesta versão. Não forneça tokens.
+
+3. HOME OPCIONAL PELO HBMenu
+Só prossiga com o backup conferido, acesso ao cartão e o primeiro teste estável.
+No launcher, entre em Configurações > HOME • testar como padrão.
+Selecione Já fiz backup. Ativar. Aguarde a confirmação de gravação.
+Saia com + e reinicie manualmente na mesma emuMMC.
+O NRO prepara a pasta em atmosphere/ps5launcher-stage e verifica os três arquivos
+antes de movê-la para atmosphere/contents/0100000000001000.
+O boot real depende das versões do sistema, Atmosphère e módulos instalados.
+Teste HOME após abrir um jogo, retomar com A, fechar com X após salvar,
+repouso, retorno e nova inicialização. O HOME experimental tem funções limitadas.
+O atalho de iniciar homebrews pelo launcher só funciona em modo NRO.
+
+4. VOLTAR AO MENU ANTERIOR
+Mesmo com tela preta, desligue completamente antes de retirar o cartão.
+No PC, procure /atmosphere/contents/0100000000001000/ps5launcher.id.
+Se a pasta só contém os três arquivos da 1.0.6 descritos em TROCA-SEGURA.txt,
+mova a pasta 0100000000001000 inteira para o PC, fora de atmosphere/contents.
+Se havia uma pasta anterior, recoloque a cópia original no mesmo lugar.
+Se não havia, deixe o caminho ausente. Não remova outras pastas.
+Se não achar o marcador ou tiver dúvida sobre a origem, compare com o backup.
+Ejete o cartão e reinicie o mesmo ambiente. O NRO pode permanecer no hbmenu.
+Para desfazer o teste de aplicativo, retire apenas o NRO de teste e restaure
+as pastas switch/PS5Launcher e switch/ps5-launcher que você guardou no início.
+
+Se conseguir abrir o mesmo NRO pelo hbmenu, a opção HOME também pode mover a
+instalação reconhecida para atmosphere/ps5launcher-disabled. Havendo conflito,
+use a recuperação pelo PC. A opção não apaga arquivos de terceiros.
+Se ocorrer erro antes de o log começar, registre o código, o Program ID,
+as versões de firmware e Atmosphère e guarde os relatórios correspondentes de
+/atmosphere/fatal_errors/ ou /atmosphere/crash_reports/, se existirem.
+Nunca compartilhe o cartão inteiro, tokens, chaves ou backups pessoais.

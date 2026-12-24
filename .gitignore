@@ -1,0 +1,8 @@
+/build/
+/romfs/qlaunch/
+/PS5Launcher.nro
+/PS5Launcher.nacp
+/PS5Launcher.elf
+/exefs.nsp
+__pycache__/
+/PS5Launcher-Switch.zip

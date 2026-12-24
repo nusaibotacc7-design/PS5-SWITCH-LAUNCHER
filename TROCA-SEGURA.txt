@@ -1,0 +1,45 @@
+PS5Launcher 1.0.6 | Troca direta da 1.0.5 e recuperação
+
+A 1.0.6 é experimental. Teste primeiro a navegação sem ligar o áudio.
+O HOME começa com o áudio do launcher pausado. A preferência salva e o
+áudio dos jogos não são alterados. Se a navegação estiver estável, a opção
+Configurações > Tela e Som > Ativar áudio nesta sessão permite testar o som
+separadamente. Ela não é necessária para usar o menu. Se ocorrer uma falha
+ao ativar, a próxima partida volta a iniciar sem áudio do launcher.
+Não há recuperação automática. Faça a troca somente com acesso ao SD
+mesmo se o HOME não aparecer. Não precisa abrir o hbmenu nem o overlay.
+
+1. Se já usa Hekate, entre em Tools > USB Tools > SD Card com cabo de dados.
+   Outra opção é o leitor de cartão com o Switch totalmente desligado.
+   Cancele qualquer pedido de formatação. Extraia o ZIP no computador.
+2. Guarde e confira cópias no PC de /switch/ps5-launcher e da pasta
+   /atmosphere/contents/0100000000001000. Não exclua o backup anterior
+   ao primeiro teste. Para o backup mais amplo, veja LEIA-ME.txt.
+3. Na pasta 0100000000001000, procure exatamente os três arquivos do teste
+   exefs.nsp, toolbox.json e ps5launcher.id. Abra ps5launcher.id como texto.
+   Se aparecer PS5Launcher-1.0.5 e só houver esses três arquivos, mova a
+   pasta inteira para fora de /atmosphere/contents. Guarde-a separada do
+   original. Se houver outros arquivos, inclusive pastas de temas, pare e
+   compare com seu backup. Não mescle pastas nem sobrescreva arquivos.
+4. Para voltar ao menu anterior agora, recoloque o backup de antes dos testes
+   no lugar da pasta removida. Se não existia pasta, deixe o caminho ausente.
+   Pule para o passo 6. Não recoloque a 1.0.5 que já apresentou a falha.
+5. Para testar a 1.0.6, confirme que o destino está livre. Copie a pasta
+   HOME-OPCIONAL/0100000000001000 do ZIP para /atmosphere/contents/ no SD.
+   Confirme que o caminho final é
+   /atmosphere/contents/0100000000001000/exefs.nsp
+   e que ps5launcher.id ao lado diz PS5Launcher-1.0.6.
+   Não copie a pasta HOME-OPCIONAL inteira. Não instale o NSP como jogo.
+   SDCard contém o aplicativo opcional. A troca direta dispensa esse NRO.
+6. Ejete a unidade no computador, saia do USB ou recoloque o cartão com o
+   console desligado. Inicie o mesmo ambiente do Atmosphère.
+7. Para desfazer a 1.0.6, siga os passos 1 a 4 e 6 com o marcador 1.0.6.
+   O menu original depende do estado anterior à primeira modificação.
+   Não restaure a NAND para desfazer essa troca.
+
+Escolha o perfil, aguarde alguns segundos e navegue pelos jogos. Teste Y para
+abrir a grade. As capas aparecem aos poucos. Se faltar memória, o menu
+pode manter os cartões sem capa. A faixa verde pode ser breve.
+Se a falha continuar, guarde, se existirem, /PS5Launcher-HOME-106.log e
+/switch/ps5-launcher/home-106.log antes de reiniciar e volte ao menu anterior.
+O HOME Check 1.1 não conhece o ID da 1.0.6. Ele pode exibir outro ID.
