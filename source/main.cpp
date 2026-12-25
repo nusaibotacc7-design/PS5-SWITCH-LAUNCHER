@@ -862,26 +862,27 @@ struct Audio {
                       {Note(587.33f, 783.99f, 0.0f, 0.12f, 0.14f, 22.0f, 0.008f, 0.08f, 0.12f)},
                       2400.0f, 0.030f, 0.12f, true);
         } else if (s16) {
-            // Timbre PS5: macio, filtrado, sem beeps agudos
+            // Timbre PS5 refinado: aveludado, grave-medio limpo, chime armonico suave
             if (!chunk[SFX_MOVE])
-                synth(pcm[SFX_MOVE], 0.075f,
-                      {Note(540.0f, 360.0f, 0.0f, 0.058f, 0.20f, 54.0f, 0.004f, 0.10f, 0.08f)},
-                      1650.0f, 0.018f, 0.08f, false);
+                synth(pcm[SFX_MOVE], 0.058f,
+                      {Note(460.0f, 305.0f, 0.0f, 0.044f, 0.17f, 62.0f, 0.003f, 0.07f, 0.05f)},
+                      1450.0f, 0.012f, 0.05f, false);
             if (!chunk[SFX_SELECT])
-                synth(pcm[SFX_SELECT], 0.52f,
-                      {Note(392.00f, 392.00f, 0.000f, 0.42f, 0.16f, 8.5f, 0.008f, 0.16f, 0.12f),
-                       Note(587.33f, 587.33f, 0.018f, 0.40f, 0.13f, 9.5f, 0.010f, 0.12f, 0.0f),
-                       Note(783.99f, 783.99f, 0.036f, 0.44f, 0.09f, 10.0f, 0.012f, 0.06f, 0.0f)},
-                      2400.0f, 0.065f, 0.24f, true);
+                synth(pcm[SFX_SELECT], 0.56f,
+                      {Note(392.00f, 392.00f, 0.000f, 0.44f, 0.14f, 7.8f, 0.007f, 0.14f, 0.10f),
+                       Note(493.88f, 493.88f, 0.016f, 0.42f, 0.11f, 8.6f, 0.008f, 0.11f, 0.06f),
+                       Note(587.33f, 587.33f, 0.032f, 0.44f, 0.10f, 9.2f, 0.009f, 0.09f, 0.04f),
+                       Note(783.99f, 783.99f, 0.052f, 0.46f, 0.075f, 9.8f, 0.011f, 0.05f, 0.0f)},
+                      2250.0f, 0.055f, 0.22f, true);
             if (!chunk[SFX_BACK])
-                synth(pcm[SFX_BACK], 0.20f,
-                      {Note(350.0f, 205.0f, 0.0f, 0.155f, 0.24f, 22.0f, 0.005f, 0.10f, 0.07f)},
-                      1150.0f, 0.032f, 0.12f, false);
+                synth(pcm[SFX_BACK], 0.18f,
+                      {Note(330.0f, 196.0f, 0.0f, 0.145f, 0.21f, 24.0f, 0.004f, 0.08f, 0.05f)},
+                      1050.0f, 0.025f, 0.10f, false);
             if (!chunk[SFX_TAB])
-                synth(pcm[SFX_TAB], 0.26f,
-                      {Note(420.0f, 660.0f, 0.000f, 0.17f, 0.14f, 16.0f, 0.014f, 0.10f, 0.26f),
-                       Note(840.0f, 990.0f, 0.025f, 0.19f, 0.07f, 18.0f, 0.016f, 0.04f, 0.0f)},
-                      2100.0f, 0.048f, 0.18f, true);
+                synth(pcm[SFX_TAB], 0.24f,
+                      {Note(392.0f, 587.33f, 0.000f, 0.16f, 0.12f, 17.0f, 0.012f, 0.09f, 0.22f),
+                       Note(783.99f, 880.0f, 0.022f, 0.18f, 0.055f, 19.0f, 0.014f, 0.04f, 0.0f)},
+                      1950.0f, 0.040f, 0.16f, true);
         }
         if (s16) {
             for (int i = 0; i < SFX_COUNT; i++)
@@ -1128,19 +1129,34 @@ static SDL_Texture* makeBlur(SDL_Surface* src) {
 // reduz a imagem para no maximo maxSide pixels (economia de memoria)
 static SDL_Surface* shrink(SDL_Surface* s, int maxSide) {
     if (!s) return nullptr;
-    SDL_Surface* conv = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_RGBA32, 0);
-    SDL_FreeSurface(s);
+    if (s->w < 1 || s->h < 1 || s->w > 4096 || s->h > 4096) {
+        SDL_FreeSurface(s);
+        return nullptr;
+    }
+    SDL_Surface* conv = s;
+    if (s->format->format != SDL_PIXELFORMAT_RGBA32) {
+        conv = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_RGBA32, 0);
+        SDL_FreeSurface(s);
+    }
     if (!conv || (conv->w <= maxSide && conv->h <= maxSide)) return conv;
     float k = (float)maxSide / std::max(conv->w, conv->h);
-    SDL_Surface* out = SDL_CreateRGBSurfaceWithFormat(0, std::max(1, (int)(conv->w * k)), std::max(1, (int)(conv->h * k)), 32, SDL_PIXELFORMAT_RGBA32);
+    int outW = std::max(1, (int)(conv->w * k));
+    int outH = std::max(1, (int)(conv->h * k));
+    SDL_Surface* out = SDL_CreateRGBSurfaceWithFormat(0, outW, outH, 32, SDL_PIXELFORMAT_RGBA32);
     if (!out) {
         if (!gIsQlaunch) return conv;
         SDL_FreeSurface(conv);
         return nullptr;
     }
     SDL_SetSurfaceBlendMode(conv, SDL_BLENDMODE_NONE);
-    SDL_SoftStretchLinear(conv, nullptr, out, nullptr);
+    SDL_SetSurfaceBlendMode(out, SDL_BLENDMODE_NONE);
+    int rc = SDL_SoftStretchLinear(conv, nullptr, out, nullptr);
+    if (rc != 0) rc = SDL_BlitScaled(conv, nullptr, out, nullptr);
     SDL_FreeSurface(conv);
+    if (rc != 0) {
+        SDL_FreeSurface(out);
+        return nullptr;
+    }
     return out;
 }
 
@@ -2281,10 +2297,11 @@ struct Job {
             if (games.size() > 1) return;  // o usuario escolhe o jogo certo
             gameId = games[0].first;
         }
+        const int maxItems = gIsQlaunch ? 10 : 15;
         std::string url = api + (logo ? "/logos/game/" + gameId + "?mimes=image/png"
                                  : hero ? "/heroes/game/" + gameId + "?dimensions=1920x620&mimes=image/png,image/jpeg"
                                         : "/grids/game/" + gameId + "?dimensions=512x512,1024x1024&mimes=image/png,image/jpeg");
-        url += "&types=static&nsfw=false&humor=false&limit=15&page=" + std::to_string(page);
+        url += "&types=static&nsfw=false&humor=false&limit=" + std::to_string(maxItems) + "&page=" + std::to_string(page);
         code = httpGet(url, key, body, &cancel);
         if (code == 401) { error = "Chave do SteamGridDB inválida"; return; }
         if (code != 200 && code != 404) { error = "Falha ao listar as imagens"; return; }
@@ -2295,31 +2312,41 @@ struct Job {
         data = list.get("data");
         if (!data) { noImage = true; return; }
         for (const JVal& e : data->arr) {
-            if (results.size() >= 15 || SDL_AtomicGet(&cancel)) break;
+            if ((int)results.size() >= maxItems || SDL_AtomicGet(&cancel)) break;
             const JVal *u = e.get("url"), *t = e.get("thumb");
             if (!u || !t) continue;
             std::string img;
             if (httpGet(t->str, "", img, &cancel) != 200) continue;
+            if (SDL_AtomicGet(&cancel)) break;
             ArtChoice a;
             a.source = u->str;
-            a.surf = shrink(loadSurfaceFromMem(img.data(), img.size()), 420);
+            a.surf = shrink(loadSurfaceFromMem(img.data(), img.size()), gIsQlaunch ? 300 : 420);
             if (a.surf) results.push_back(a);
         }
         if (results.empty()) noImage = true;
     }
 
     void save() {
+        const size_t maxBytes = gIsQlaunch ? (8u * 1024 * 1024) : (16u * 1024 * 1024);
         std::string img;
         if (source.compare(0, 4, "http") == 0) {
             if (httpGet(source, "", img, &cancel) != 200) { error = "Falha no download"; return; }
             if (img.empty()) { error = "Download vazio"; return; }
+            if (img.size() > maxBytes) { error = "Imagem grande demais"; return; }
         } else {
+            struct stat st{};
+            if (stat(source.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+                error = "Não foi possível abrir a imagem";
+                return;
+            }
+            if ((size_t)st.st_size > maxBytes) { error = "Imagem grande demais"; return; }
             FILE* f = fopen(source.c_str(), "rb");
             if (!f) { error = "Não foi possível abrir a imagem"; return; }
             char buf[16384];
             size_t n;
             while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-                if (memWrite(buf, 1, n, &img) != n) {
+                if (SDL_AtomicGet(&cancel)) { fclose(f); return; }
+                if (img.size() + n > maxBytes || memWrite(buf, 1, n, &img) != n) {
                     fclose(f);
                     error = "Imagem grande demais";
                     return;
@@ -2329,15 +2356,17 @@ struct Job {
             fclose(f);
             if (readErr || img.empty()) { error = "Não foi possível abrir a imagem"; return; }
         }
+        if (SDL_AtomicGet(&cancel)) return;
         ext = detectImageExt(img.data(), img.size());
         if (ext.empty()) { error = "Formato de imagem não suportado"; return; }
         SDL_Surface* test = loadSurfaceFromMem(img.data(), img.size());
-        if (!test || test->w < 16 || test->h < 16) {
+        if (!test || test->w < 16 || test->h < 16 || test->w > 4096 || test->h > 4096) {
             if (test) SDL_FreeSurface(test);
-            error = "Formato de imagem não suportado";
+            error = "Dimensão ou formato de imagem inválido";
             return;
         }
         SDL_FreeSurface(test);
+        if (SDL_AtomicGet(&cancel)) return;
         FILE* f = fopen(dest.c_str(), "wb");
         if (!f) { error = "Não foi possível salvar no cartão SD"; return; }
         bool ok = fwrite(img.data(), 1, img.size(), f) == img.size();
@@ -2347,7 +2376,8 @@ struct Job {
 
     static int run(void* arg) {
         Job* j = (Job*)arg;
-        svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1U << 1);
+        // Em qlaunch (SystemApplet), nao altera mascara de nucleo para evitar aborto/erro 2128-0100.
+        if (!gIsQlaunch) svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1U << 1);
         if (j->apply) j->save();
         else j->search();
         SDL_AtomicSet(&j->done, 1);
@@ -2437,6 +2467,7 @@ struct App {
     int cardSel = 0;
     float profileAnim = 1, gameAnim = 0, cardsAnim = 0;
     float fade = 1.0f;
+    float unlockAnim = 1.0f;
     float selTime = 0;
     float parallax = 0;
     float bgT = 1.0f;
@@ -3316,6 +3347,7 @@ static void freeArt() {
 
 // Baixa a pagina atual do tipo atual; sem jogo escolhido, procura pelo nome.
 static void fetchArt() {
+    if (gJob.busy()) { app.showToast("Aguarde a imagem atual"); return; }
     std::string key = sgdbKey();
     if (!gWalls.netReady) { app.showToast("Rede indisponível"); return; }
     if (key.empty()) { app.showToast("Defina a chave do SteamGridDB nas Configurações"); return; }
@@ -3335,6 +3367,7 @@ static void fetchArt() {
 }
 
 static void searchArt(const std::string& term) {
+    if (gJob.busy()) { app.showToast("Aguarde a imagem atual"); return; }
     app.artTerm.clear();
     // remove simbolos de marca, que atrapalham a busca
     for (size_t i = 0; i < term.size(); i++) {
@@ -3350,7 +3383,10 @@ static void searchArt(const std::string& term) {
 }
 
 static void localArt() {
+    if (gJob.busy()) { app.showToast("Aguarde a imagem atual"); return; }
     const std::string dir = BASE_DIR "/my-pictures";
+    const size_t maxBytes = gIsQlaunch ? (8u * 1024 * 1024) : (16u * 1024 * 1024);
+    const size_t maxThumbs = gIsQlaunch ? 20u : 40u;
     freeArt();
     app.artOnline = false;
     app.artEmpty = false;
@@ -3360,11 +3396,18 @@ static void localArt() {
     if (d) {
         while (dirent* e = readdir(d)) {
             const char* ext = strrchr(e->d_name, '.');
-            if (!ext || (strcasecmp(ext, ".png") && strcasecmp(ext, ".jpg") && strcasecmp(ext, ".jpeg"))) continue;
-            if (app.art.size() >= 40) break;
+            if (!ext) continue;
+            bool okExt = (!strcasecmp(ext, ".png") || !strcasecmp(ext, ".jpg") || !strcasecmp(ext, ".jpeg") ||
+                          (gWebpOk && !strcasecmp(ext, ".webp")));
+            if (!okExt) continue;
+            if (app.art.size() >= maxThumbs) break;
+            std::string full = dir + "/" + e->d_name;
+            struct stat st{};
+            if (stat(full.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (size_t)st.st_size > maxBytes)
+                continue;
             ArtChoice a;
-            a.source = dir + "/" + e->d_name;
-            a.surf = shrink(IMG_Load(a.source.c_str()), 420);
+            a.source = full;
+            a.surf = shrink(IMG_Load(a.source.c_str()), gIsQlaunch ? 280 : 420);
             if (a.surf) app.art.push_back(a);
         }
         closedir(d);
@@ -3375,15 +3418,18 @@ static void localArt() {
 }
 
 static void applyArt() {
+    if (gJob.busy()) { app.showToast("Aguarde a imagem atual"); return; }
     if (app.artItem < 0 || app.artItem >= (int)gItems.size() || app.artSel < 0 || app.artSel >= (int)app.art.size()) return;
+    if (app.art[app.artSel].source.empty()) return;
     Item& it = gItems[app.artItem];
     std::string dir = mediaDir(it);
+    const char* stem = app.artLogo ? "logo" : app.artHero ? "bg" : "cover";
     gJob.apply = true;
     gJob.hero = app.artHero;
     gJob.logo = app.artLogo;
     gJob.source = app.art[app.artSel].source;
     // grava em arquivo temporario; so substitui o antigo se der certo
-    gJob.dest = dir + "/new.tmp";
+    gJob.dest = dir + "/" + stem + ".tmp";
     freeArt();
     gJob.start();
 }
@@ -3424,13 +3470,24 @@ struct Logos {
             l->busy = id;
             SDL_UnlockMutex(l->mtx);
             std::string p = findMediaFile(std::string(MEDIA_DIR "/") + titleHex(id), "logo");
-            SDL_Surface* s = !p.empty() ? shrink(IMG_Load(p.c_str()), 420) : nullptr;
+            SDL_Surface* s = nullptr;
+            if (!p.empty()) {
+                struct stat st{};
+                const size_t maxBytes = gIsQlaunch ? (8u * 1024 * 1024) : (16u * 1024 * 1024);
+                if (stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && (size_t)st.st_size <= maxBytes)
+                    s = shrink(IMG_Load(p.c_str()), 420);
+            }
             SDL_LockMutex(l->mtx);
             l->busy = 0;
-            l->done = id;
-            l->doneGen = g;
-            l->surf = s;
-            l->hasDone = true;
+            if (g == l->genOf(id) && !l->quit) {
+                if (l->surf) SDL_FreeSurface(l->surf);
+                l->done = id;
+                l->doneGen = g;
+                l->surf = s;
+                l->hasDone = true;
+            } else if (s) {
+                SDL_FreeSurface(s);
+            }
         }
         SDL_UnlockMutex(l->mtx);
         return 0;
@@ -3462,7 +3519,7 @@ struct Logos {
     }
 
     void request(u64 id) {
-        if (!gAllowHomeArtwork || !thread || cache.count(id)) return;
+        if (!gAllowHomeArtwork || !thread || !mtx || cache.count(id)) return;
         SDL_LockMutex(mtx);
         if (busy != id && !(hasDone && done == id)) {
             wanted = id;
@@ -3471,8 +3528,8 @@ struct Logos {
         SDL_UnlockMutex(mtx);
     }
 
-    void poll() {
-        if (!thread) return;
+    void poll(u64 curId = 0) {
+        if (!thread || !mtx) return;
         SDL_LockMutex(mtx);
         bool got = hasDone;
         u64 id = done;
@@ -3484,15 +3541,19 @@ struct Logos {
         SDL_UnlockMutex(mtx);
         if (!got) return;
         if (!stale && !cache.count(id)) {
-            if (cache.size() >= (gIsQlaunch ? 6u : MAX)) {  // descarta o usado ha mais tempo
-                auto old = cache.begin();
-                for (auto i = cache.begin(); i != cache.end(); ++i)
-                    if (i->second.used < old->second.used) old = i;
-                if (old->second.tex) {
-                    dims.erase(old->second.tex);
-                    SDL_DestroyTexture(old->second.tex);
+            if (cache.size() >= (gIsQlaunch ? 6u : MAX)) {  // descarta o usado ha mais tempo (protegendo curId)
+                auto old = cache.end();
+                for (auto i = cache.begin(); i != cache.end(); ++i) {
+                    if (curId && i->first == curId) continue;
+                    if (old == cache.end() || i->second.used < old->second.used) old = i;
                 }
-                cache.erase(old);
+                if (old != cache.end()) {
+                    if (old->second.tex) {
+                        dims.erase(old->second.tex);
+                        SDL_DestroyTexture(old->second.tex);
+                    }
+                    cache.erase(old);
+                }
             }
             int sw = s ? s->w : 0, sh = s ? s->h : 0;
             SDL_Texture* tex = textureFromSurface(s);
@@ -3506,6 +3567,12 @@ struct Logos {
         if (mtx) {
             SDL_LockMutex(mtx);
             itemGen[id]++;  // invalida apenas leituras deste jogo
+            if (wanted == id) wanted = 0;
+            if (hasDone && done == id) {
+                if (surf) SDL_FreeSurface(surf);
+                surf = nullptr;
+                hasDone = false;
+            }
             SDL_UnlockMutex(mtx);
         }
         auto it = cache.find(id);
@@ -3555,7 +3622,7 @@ static void pollJob() {
         std::string final = dir + "/" + stem + ext;
         // Guarda a imagem antiga ate a nova estar salva, para ela nao sumir em caso de falha.
         const std::string old = findMediaFile(dir, stem);
-        const std::string bak = dir + "/old.bak";
+        const std::string bak = dir + "/" + stem + ".bak";
         remove(bak.c_str());
         if (!old.empty()) rename(old.c_str(), bak.c_str());
         remove(final.c_str());
@@ -3568,13 +3635,14 @@ static void pollJob() {
         for (const char* e : {".png", ".jpg", ".jpeg", ".webp"})
             if (ext != e) remove((dir + "/" + stem + e).c_str());
         remove(bak.c_str());
-        if (gJob.logo) gLogos.drop(it.id);
-        else if (gJob.hero) {
+        if (gJob.logo) {
+            gLogos.drop(it.id);
+            gLogos.request(it.id);
+        } else if (gJob.hero) {
             remove((std::string(CACHE_DIR "/") + titleHex(it.id) + "_bg.jpg").c_str());
             gWalls.invalidate(it.id, app.bgCur, app.bgPrev);
             gWalls.request(it.id, true);
-        }
-        else {
+        } else {
             if (app.bgCur == it.blur) app.bgCur = nullptr;
             if (app.bgPrev == it.blur) app.bgPrev = nullptr;
             loadIcon(it);
@@ -3980,9 +4048,19 @@ static void runAction(Action a, int arg) {
             }
             break;
         case ACT_SLEEP: {
-            gSleepRequested = true;
+            bool wasLocked = app.locked;
+            if (!gGameInFront && app.screen == SCR_HOME) {
+                gSleepRequested = true;
+                app.locked = true;
+                app.lockHold = 0.35f;
+                app.fade = 0.6f;
+            }
             Result rc = appletStartSleepSequence(true);
-            if (R_FAILED(rc)) app.showToast(format("Repouso indisponível neste modo (0x%X)", rc));
+            if (R_FAILED(rc)) {
+                gSleepRequested = false;
+                app.locked = wasLocked;
+                app.showToast(format("Repouso indisponível neste modo (0x%X)", rc));
+            }
             break;
         }
         case ACT_REBOOT_ASK:
@@ -4148,7 +4226,12 @@ static void handleInput(u64 k) {
     bool a = k & HidNpadButton_A, b = k & HidNpadButton_B;
 
     if (app.locked) {
-        if (k && app.lockHold <= 0) { app.locked = false; app.fade = 1.0f; gAudio.play(SFX_SELECT); }
+        if (k && app.lockHold <= 0) {
+            app.locked = false;
+            app.fade = 0.0f;
+            app.unlockAnim = 0.0f;
+            gAudio.play(SFX_SELECT);
+        }
         return;
     }
     if (k & HidNpadButton_Plus) {
@@ -4456,11 +4539,12 @@ static void update(float dt) {
     gTime += dt;
     updateParticles(dt);
     app.fade = std::max(0.0f, app.fade - dt * 1.8f);
+    app.unlockAnim = approachf(app.unlockAnim, 1.0f, 5.2f, dt);
     app.toastTime = std::max(0.0f, app.toastTime - dt);
     app.returnTime = std::max(0.0f, app.returnTime - dt);
     app.lockHold = std::max(0.0f, app.lockHold - dt);
     app.profileAnim = approachf(app.profileAnim, (float)app.profileSel, 12, dt);
-    app.gameAnim = approachf(app.gameAnim, (float)app.game, 14, dt);
+    app.gameAnim = approachf(app.gameAnim, (float)app.game, 16, dt);
     app.cardsAnim = approachf(app.cardsAnim, app.focus == FOCUS_CARDS ? 1.0f : 0.0f, 12, dt);
     app.parallax = approachf(app.parallax, 0, 4, dt);
     app.enter = approachf(app.enter, 1, 7, dt);
@@ -4543,7 +4627,7 @@ static void update(float dt) {
     Item* g = current();
     if (g) app.selTime += dt;
     // Adia upload/descarte de texturas e leitura em SD enquanto o usuario rola rapido
-    if (gAllowHomeArtwork && app.selTime >= 0.16f) gLogos.poll();
+    if (gAllowHomeArtwork && app.selTime >= 0.16f) gLogos.poll(g ? g->id : 0);
     if (app.screen == SCR_HOME && gTheme != 1 && !app.grid && g && app.selTime > 0.22f) {
         // carrega o logo atual e depois os vizinhos, um de cada vez
         const int order[3] = {app.game, app.game + 1, app.game - 1};
@@ -4710,7 +4794,8 @@ static void drawBgLayer(SDL_Texture* t, float alpha, float offset) {
     SDL_FRect uv = coverUVDims(tw, th, SCREEN_W, SCREEN_H);
     SDL_Rect src = {(int)(uv.x * tw), (int)(uv.y * th), std::max(1, (int)(uv.w * tw)), std::max(1, (int)(uv.h * th))};
     float drift = std::sin(gTime * 0.16f) * 7.0f;
-    float zoom = lerpf(1.032f, 1.0f, easeOutCubic(app.bgT));
+    float wakeZoom = (gTheme != 1) ? lerpf(1.06f, 1.0f, easeOutCubic(app.unlockAnim)) : 1.0f;
+    float zoom = lerpf(1.032f, 1.0f, easeOutCubic(app.bgT)) * wakeZoom;
     float w = (SCREEN_W + 96.0f) * zoom;
     float h = (SCREEN_H + 54.0f) * zoom;
     float yShift = -24.0f * app.cardsAnim;
@@ -4742,8 +4827,9 @@ static void renderBackground() {
 }
 
 static void renderTopBar() {
-    float topAlpha = 1.0f - 0.52f * app.cardsAnim;
-    float yShift = -10.0f * app.cardsAnim;
+    float wake = easeOutCubic(app.unlockAnim);
+    float topAlpha = (1.0f - 0.52f * app.cardsAnim) * wake;
+    float yShift = -10.0f * app.cardsAnim - (1.0f - wake) * 18.0f;
     float x = 80;
     for (int i = -1; i < 3; i++) {
         bool on = app.tab == i;
@@ -4813,9 +4899,10 @@ static void drawCard(const Item& g, SDL_FRect r, float rad, float alpha) {
 static const float SEL_CARD = 126;
 
 static void renderCarousel() {
+    float wake = easeOutCubic(app.unlockAnim);
     const float anchor = 80, small = 86, big = SEL_CARD, gap = 10;
-    const float top = 86 - 52 * app.cardsAnim;
-    const float rowAlpha = 1.0f - 0.65f * app.cardsAnim;
+    const float top = 86 - 52 * app.cardsAnim + (1.0f - wake) * 20.0f;
+    const float rowAlpha = (1.0f - 0.65f * app.cardsAnim) * wake;
     int n = (int)gView.size();
     auto weight = [&](int i) { return clampf(1.0f - std::fabs(i - app.gameAnim), 0, 1); };
     auto width = [&](int i) { return lerpf(small, big, easeOutCubic(weight(i))); };
@@ -4869,8 +4956,7 @@ static void renderCarousel() {
 
 static void renderCard(SDL_FRect r, bool focused, const std::string& title) {
     if (focused) glowBorder(r, 15, 1.0f);
-    fillRounded(r, 15, focused ? rgba(22, 26, 38, 238) : rgba(12, 14, 22, 206));
-    strokeRounded(r, 15, 1.1f, rgba(255, 255, 255, focused ? 76 : 26));
+    fillRounded(r, 15, focused ? rgba(24, 28, 42, 240) : rgba(14, 16, 24, 206));
     if (!title.empty()) drawText(title, r.x + 20, r.y + 18, 17, rgba(228, 232, 244, 230), 0, true);
 }
 
@@ -4915,8 +5001,9 @@ static void drawFit(SDL_Texture* t, SDL_FRect box, int alpha) {
 
 static void renderDetails() {
     const Item& g = *current();
-    float shift = -76 * app.cardsAnim;
-    float in = easeOutCubic(app.selTime * 3.4f);
+    float wake = easeOutCubic(app.unlockAnim);
+    float shift = -76 * app.cardsAnim + (1.0f - wake) * 26.0f;
+    float in = easeOutCubic(app.selTime * 3.4f) * wake;
     float slideX = (1.0f - in) * 16.0f;
 
     if (g.kind == K_LIBRARY) return;
@@ -4946,47 +5033,40 @@ static void renderDetails() {
     // Subtitulo / tagline logo abaixo da logo (como na referencia)
     drawText(cachedSub, 80 + slideX, 426 + shift, 18, rgba(226, 232, 244, (int)(218 * in)), 0, false, false);
 
-    // Botao principal "Jogar" (vidro escuro quando ocioso, branco elevado no foco)
+    // Botao principal "Jogar" (estilo PS5 puro: SEM contorno)
     bool fp = app.focus == FOCUS_BUTTONS && app.buttonSel == 0;
     bool fm = app.focus == FOCUS_BUTTONS && app.buttonSel == 1;
-    float pop = fp ? 2.0f : 0.0f;
+    float pop = fp ? 2.5f : 0.0f;
     SDL_FRect play = {80 - pop, 484 + shift - pop, 214 + pop * 2, 54 + pop * 2};
     if (fp) {
-        glowBorder(play, 28, 1.0f);
-        fillRounded(play, 28, rgba(255, 255, 255, 246));
-        drawText(g.kind == K_GAME ? "Jogar" : "Abrir", play.x + play.w / 2, play.y + 13, 21, DARK, 1, true, false);
+        fillRounded(play, 28, rgba(255, 255, 255, (int)(248 * wake)));
+        drawText(g.kind == K_GAME ? "Jogar" : "Abrir", play.x + play.w / 2, play.y + 13, 21, rgba(16, 18, 28, (int)(255 * wake)), 1, true, false);
     } else {
-        fillRounded(play, 27, rgba(32, 36, 48, 168));
-        strokeRounded(play, 27, 1.2f, rgba(255, 255, 255, 62));
-        drawText(g.kind == K_GAME ? "Jogar" : "Abrir", play.x + play.w / 2, play.y + 13, 21, rgba(245, 247, 252, 242), 1, true, false);
+        fillRounded(play, 27, rgba(36, 40, 54, (int)(178 * wake)));
+        drawText(g.kind == K_GAME ? "Jogar" : "Abrir", play.x + play.w / 2, play.y + 13, 21, rgba(245, 247, 252, (int)(242 * wake)), 1, true, false);
     }
 
-    float mpop = fm ? 2.0f : 0.0f;
+    // Botao "..." (estilo PS5 puro: SEM contorno)
+    float mpop = fm ? 2.5f : 0.0f;
     SDL_FRect more = {310 - mpop, 484 + shift - mpop, 54 + mpop * 2, 54 + mpop * 2};
-    if (fm) {
-        glowBorder(more, 28, 1.0f);
-        fillRounded(more, 28, WHITE);
-    } else {
-        fillRounded(more, 27, rgba(32, 36, 48, 168));
-        strokeRounded(more, 27, 1.2f, rgba(255, 255, 255, 62));
-    }
-    for (int i = -1; i <= 1; i++) fillCircle(more.x + more.w / 2 + i * 11, more.y + more.h / 2, 3.2f, fm ? DARK : WHITE);
+    fillRounded(more, 28, fm ? rgba(255, 255, 255, (int)(248 * wake)) : rgba(36, 40, 54, (int)(178 * wake)));
+    for (int i = -1; i <= 1; i++)
+        fillCircle(more.x + more.w / 2 + i * 11, more.y + more.h / 2, 3.2f, fm ? rgba(16, 18, 28, (int)(255 * wake)) : rgba(255, 255, 255, (int)(240 * wake)));
 
-    // Badge compacto de horas jogadas no canto inferior direito (igual "2h" da referencia)
+    // Badge compacto de horas jogadas no canto inferior direito (SEM contorno)
     std::string pt = app.selTime > 0.25f ? playTime(g) : "";
     std::string ptShort = compactPlayTime(pt);
     if (!ptShort.empty()) {
         float tw = textWidth(ptShort, 16, true);
         float pw = tw + 46.0f;
         SDL_FRect pill = {SCREEN_W - 64.0f - pw, 512.0f + shift, pw, 34.0f};
-        fillRounded(pill, 17.0f, rgba(12, 14, 22, (int)(190 * in)));
-        strokeRounded(pill, 17.0f, 1.0f, rgba(255, 255, 255, (int)(36 * in)));
+        fillRounded(pill, 17.0f, rgba(16, 18, 28, (int)(192 * in)));
         iconClockMini(pill.x + 19.0f, pill.y + 17.0f, 7.5f, rgba(240, 244, 252, (int)(240 * in)));
         drawText(ptShort, pill.x + 34.0f, pill.y + 8.0f, 16, rgba(245, 248, 255, (int)(245 * in)), 0, true, false);
     }
 
     // Cards inferiores espiando no rodape e subindo suavemente ao pressionar Baixo
-    float cy = 610 - 118 * app.cardsAnim;
+    float cy = 610 - 118 * app.cardsAnim + (1.0f - wake) * 42.0f;
     SDL_FRect c1 = {80, cy, 344, 152};
     SDL_FRect c2 = {446, cy, 408, 152};
 
@@ -5336,6 +5416,13 @@ static void renderHome() {
         renderCarousel();
         renderDetails();
         drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Grade"}});
+    }
+    if (gTheme != 1 && !app.grid && app.unlockAnim < 0.995f) {
+        // Animacao suave saindo do modo repouso: veu escuro + onda circular Switch dissolvendo
+        float u = easeOutCubic(app.unlockAnim);
+        float rem = 1.0f - u;
+        shade((int)(rem * 195.0f));
+        strokeCircle(SCREEN_W * 0.5f, 342.0f, 102.0f + u * 520.0f, 2.5f, rgba(210, 228, 255, (int)(rem * 140.0f)));
     }
     if (gIsQlaunch && gHasRunningApp && !app.grid) {
         float pulse = 0.65f + 0.35f * std::sin(gTime * 3.2f);
@@ -5782,11 +5869,12 @@ static void onApplet(AppletHookType hook, void*) {
         if (gIsQlaunch && !gHasRunningApp) {
             gQlaunchNeedForeground = true;
         }
-        // No HOME, so bloqueia depois de um repouso de verdade (nao ao abrir jogos).
+        // No HOME, bloqueia imediatamente ao retornar de repouso (nao ao abrir jogos).
         if (app.screen == SCR_HOME && (!gIsQlaunch || gSleepRequested)) {
             gSleepRequested = false;
             app.locked = true;
-            app.fade = 1.0f;
+            app.lockHold = 0.35f;
+            app.fade = 0.6f;
         }
         gPlayTimeGen++;
         gBatteryNext = 0;
@@ -5794,7 +5882,14 @@ static void onApplet(AppletHookType hook, void*) {
 }
 
 static void requestSleep() {
-    if (!gGameInFront) gSleepRequested = true;
+    if (!gGameInFront) {
+        gSleepRequested = true;
+        if (app.screen == SCR_HOME) {
+            app.locked = true;
+            app.lockHold = 0.35f;
+            app.fade = 0.6f;
+        }
+    }
     appletStartSleepSequence(true);
 }
 
@@ -5813,7 +5908,8 @@ static bool pumpEvents() {
         if (msg == 26 && gSleepRequested && app.screen == SCR_HOME) {  // FinishedSleepSequence
             gSleepRequested = false;
             app.locked = true;
-            app.fade = 1.0f;
+            app.lockHold = 0.35f;
+            app.fade = 0.6f;
         }
         if (!appletProcessMessage(msg)) return false;
     }
@@ -5981,16 +6077,19 @@ int main(int argc, char** argv) {
         bool logosStarted = false, wallsStarted = false;
         bootLog("Ready");
         bool wasInGame = false;
-        // O RTC continua contando no repouso: um salto grande indica que o console dormiu.
+        // O RTC continua contando no repouso: ativa a tela de despertar em ate 1 segundo.
         u64 rtcLast = 0;
         timeGetCurrentTime(TimeType_Default, &rtcLast);
         while (app.running && pumpEvents()) {
+            Uint64 now = SDL_GetPerformanceCounter();
+            double elapsedSec = (double)(now - last) / freq;
             u64 rtcNow = rtcLast;
             if (R_SUCCEEDED(timeGetCurrentTime(TimeType_Default, &rtcNow))) {
-                if (rtcNow >= rtcLast + 4 && !(gHasRunningApp && gGameInFront)) {
+                if (app.screen == SCR_HOME && !(gHasRunningApp && gGameInFront) &&
+                    ((rtcNow >= rtcLast + 1 && elapsedSec >= 0.85) || rtcNow >= rtcLast + 2)) {
                     app.locked = true;
-                    app.lockHold = 0.7f;
-                    app.fade = 1.0f;
+                    app.lockHold = 0.35f;
+                    app.fade = 0.6f;
                     gSleepRequested = false;
                     if (gIsQlaunch) gQlaunchNeedForeground = true;
                 }
@@ -6011,8 +6110,7 @@ int main(int argc, char** argv) {
                 wasInGame = false;
                 app.returnTime = 0.8f;
             }
-            Uint64 now = SDL_GetPerformanceCounter();
-            float dt = clampf((float)((now - last) / freq), 0.0f, 0.1f);
+            float dt = clampf((float)elapsedSec, 0.0f, 0.1f);
             last = now;
             gFrame++;
 
@@ -6023,7 +6121,10 @@ int main(int argc, char** argv) {
             gInput.update(dt);
             handleInput(gInput.down);
             // Teclado e applets bloqueiam aqui; isso nao e repouso.
-            if (gInput.down) timeGetCurrentTime(TimeType_Default, &rtcLast);
+            if (gInput.down) {
+                timeGetCurrentTime(TimeType_Default, &rtcLast);
+                last = SDL_GetPerformanceCounter();
+            }
             if (!app.running) break;
             const bool menu = gIsQlaunch && !app.locked && app.screen == SCR_HOME;
             if (menu && !menuFrames) heapAvailable("Before menu");
