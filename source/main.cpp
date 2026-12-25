@@ -1894,6 +1894,27 @@ static void iconAlbumPic(float x, float y, SDL_Color c) {
     line(x - 7.5f, y + 5.5f, x - 1.0f, y - 0.5f, 2.0f, c);
     line(x - 1.0f, y - 0.5f, x + 7.5f, y + 5.5f, 2.0f, c);
 }
+static void iconClockMini(float x, float y, float r, SDL_Color c) {
+    strokeCircle(x, y, r, 1.9f, c);
+    line(x, y, x, y - r * 0.55f, 1.8f, c);
+    line(x, y, x + r * 0.42f, y + r * 0.2f, 1.8f, c);
+}
+// icone compacto de par de Joy-Cons (100% Switch) para a biblioteca e cards
+static void iconJoyConMini(float x, float y, float u, SDL_Color c) {
+    const float w = 7.0f * u, h = 16.0f * u, gap = 2.5f * u;
+    strokeRounded({x - gap * 0.5f - w, y - h * 0.5f, w, h}, 3.0f * u, std::max(1.4f, 1.6f * u), c);
+    fillCircle(x - gap * 0.5f - w * 0.5f, y - h * 0.16f, 1.6f * u, c);
+    fillRounded({x + gap * 0.5f, y - h * 0.5f, w, h}, 3.0f * u, c);
+}
+static void iconSwitchLibrary(float x, float y, float u, SDL_Color c) {
+    // 2x2 blocos estilizados + par de Joy-Cons compacto (estilo tile Biblioteca da referencia)
+    for (int k = 0; k < 4; k++) {
+        float ox = (k % 2) * 14.0f * u, oy = (k / 2) * 14.0f * u;
+        if (k == 3) continue;
+        fillRounded({x - 21.0f * u + ox, y - 20.0f * u + oy, 10.5f * u, 10.5f * u}, 2.4f * u, c);
+    }
+    iconJoyConMini(x + 9.0f * u, y + 6.0f * u, u * 1.15f, c);
+}
 
 static void drawAvatar(const Profile& p, float cx, float cy, float r, float alpha = 1.0f) {
     if (p.avatar) {
@@ -4582,6 +4603,12 @@ static void createVignette() {
     if (gVignette) SDL_SetTextureBlendMode(gVignette, SDL_BLENDMODE_BLEND);
 }
 
+static float easeOutCubic(float t) {
+    float c = clampf(t, 0.0f, 1.0f);
+    float inv = 1.0f - c;
+    return 1.0f - inv * inv * inv;
+}
+
 static void drawBgLayer(SDL_Texture* t, float alpha, float offset) {
     if (!t || alpha <= 0) return;
     int tw = 0, th = 0;
@@ -4590,8 +4617,12 @@ static void drawBgLayer(SDL_Texture* t, float alpha, float offset) {
     }
     SDL_FRect uv = coverUVDims(tw, th, SCREEN_W, SCREEN_H);
     SDL_Rect src = {(int)(uv.x * tw), (int)(uv.y * th), std::max(1, (int)(uv.w * tw)), std::max(1, (int)(uv.h * th))};
-    float drift = std::sin(gTime * 0.18f) * 8.0f;
-    SDL_FRect dst = {-48 + offset + drift, -27, SCREEN_W + 96, SCREEN_H + 54};
+    float drift = std::sin(gTime * 0.16f) * 7.0f;
+    float zoom = lerpf(1.032f, 1.0f, easeOutCubic(app.bgT));
+    float w = (SCREEN_W + 96.0f) * zoom;
+    float h = (SCREEN_H + 54.0f) * zoom;
+    float yShift = -24.0f * app.cardsAnim;
+    SDL_FRect dst = {(SCREEN_W - w) * 0.5f + offset + drift, (SCREEN_H - h) * 0.5f + yShift, w, h};
     SDL_SetTextureAlphaMod(t, (Uint8)(clampf(alpha, 0, 1) * 255));
     SDL_SetTextureColorMod(t, 255, 255, 255);
     SDL_RenderCopyF(gRen, t, &src, &dst);
@@ -4619,34 +4650,38 @@ static void renderBackground() {
 }
 
 static void renderTopBar() {
-    float x = 64;
+    float topAlpha = 1.0f - 0.52f * app.cardsAnim;
+    float yShift = -10.0f * app.cardsAnim;
+    float x = 80;
     for (int i = -1; i < 3; i++) {
         bool on = app.tab == i;
-        drawText(TAB_NAMES[i + 1], x, 24, 27, on ? WHITE : rgba(200, 204, 218, 150), 0, on);
-        x += textWidth(TAB_NAMES[i + 1], 27, on) + 40;
+        SDL_Color tc = on ? withAlpha(WHITE, topAlpha) : withAlpha(rgba(214, 220, 236, 148), topAlpha);
+        drawText(TAB_NAMES[i + 1], x, 26 + yShift, 25, tc, 0, on);
+        x += textWidth(TAB_NAMES[i + 1], 25, on) + 34;
     }
 
-    const float ix[3] = {1000, 1062, 1126};
+    const float ix[3] = {962, 1024, 1088};
+    const float iy = 42 + yShift;
     for (int i = 0; i < 3; i++) {
         bool f = app.focus == FOCUS_TOP && app.topSel == i;
-        SDL_Color c = WHITE;
+        SDL_Color c = withAlpha(WHITE, f ? 1.0f : topAlpha);
         if (f && i < 2) {
-            fillCircle(ix[i], 42, 23, WHITE);
+            fillCircle(ix[i], iy, 22, WHITE);
             c = DARK;
         }
-        if (i == 0) iconSearch(ix[i], 42, c);
-        else if (i == 1) iconGear(ix[i], 42, c);
+        if (i == 0) iconSearch(ix[i], iy, c);
+        else if (i == 1) iconGear(ix[i], iy, c);
         else {
-            if (f) strokeCircle(ix[i], 42, 24, 3, WHITE);
-            drawAvatar(gProfiles[app.activeProfile], ix[i], 42, 19);
-            fillCircle(ix[i] + 14, 56, 7, rgba(12, 14, 24, 255));
-            fillCircle(ix[i] + 14, 56, 5, rgba(60, 214, 110, 255));
+            if (f) strokeCircle(ix[i], iy, 23, 2.8f, WHITE);
+            drawAvatar(gProfiles[app.activeProfile], ix[i], iy, 18.5f, f ? 1.0f : topAlpha);
+            fillCircle(ix[i] + 13.5f, iy + 13.5f, 6.5f, rgba(10, 12, 20, (int)(255 * (f ? 1.0f : topAlpha))));
+            fillCircle(ix[i] + 13.5f, iy + 13.5f, 4.6f, rgba(64, 224, 120, (int)(255 * (f ? 1.0f : topAlpha))));
         }
     }
-    drawText(clockText(), SCREEN_W - 48, 27, 24, WHITE, 2);
     if (gPsmOk) {
-        drawText(format("%u%%", cachedBatteryPct()), 950, 30, 20, WHITE, 2);
+        drawText(format("%u%%", cachedBatteryPct()), 920, 31 + yShift, 17, withAlpha(rgba(225, 232, 245, 200), topAlpha), 2);
     }
+    drawText(clockText(), SCREEN_W - 56, 28 + yShift, 23, withAlpha(WHITE, topAlpha), 2, false, false);
 }
 
 // quadrado de um item (capa, ou desenho para itens sem imagem)
@@ -4656,82 +4691,95 @@ static void drawCard(const Item& g, SDL_FRect r, float rad, float alpha) {
         fillRounded(r, rad, rgba(255, 255, 255, (int)(255 * alpha)), g.icon, uv);
         return;
     }
-    fillRounded(r, rad, rgba(50, 58, 90, (int)(255 * alpha)));
+    bool utilTile = (g.kind == K_ALBUM || g.kind == K_MUSIC || g.kind == K_LIBRARY || g.kind == K_FOLDER);
+    fillRounded(r, rad, utilTile ? rgba(22, 26, 36, (int)(218 * alpha)) : rgba(48, 56, 86, (int)(235 * alpha)));
+    if (utilTile) strokeRounded(r, rad, 1.1f, rgba(255, 255, 255, (int)(26 * alpha)));
     float cx = r.x + r.w / 2, cy = r.y + r.h / 2, u = r.w / 100;
     SDL_Color c = withAlpha(WHITE, alpha);
     if (g.kind == K_ALBUM) {
-        strokeRounded({cx - 28 * u, cy - 21 * u, 56 * u, 42 * u}, 6 * u, 3.5f * u, c);
-        fillCircle(cx + 12 * u, cy - 8 * u, 5 * u, c);
-        line(cx - 22 * u, cy + 14 * u, cx - 7 * u, cy - 2 * u, 3.5f * u, c);
-        line(cx - 7 * u, cy - 2 * u, cx + 9 * u, cy + 14 * u, 3.5f * u, c);
+        strokeRounded({cx - 26 * u, cy - 20 * u, 52 * u, 40 * u}, 6 * u, 3.2f * u, c);
+        fillCircle(cx + 11 * u, cy - 7 * u, 4.5f * u, c);
+        line(cx - 20 * u, cy + 13 * u, cx - 6 * u, cy - 2 * u, 3.2f * u, c);
+        line(cx - 6 * u, cy - 2 * u, cx + 9 * u, cy + 13 * u, 3.2f * u, c);
     } else if (g.kind == K_MUSIC) {
-        fillCircle(cx - 13 * u, cy + 16 * u, 9 * u, c);
-        fillCircle(cx + 20 * u, cy + 10 * u, 9 * u, c);
-        line(cx - 6 * u, cy + 16 * u, cx - 6 * u, cy - 20 * u, 4 * u, c);
-        line(cx + 27 * u, cy + 10 * u, cx + 27 * u, cy - 26 * u, 4 * u, c);
-        line(cx - 6 * u, cy - 20 * u, cx + 27 * u, cy - 26 * u, 7 * u, c);
+        fillCircle(cx - 12 * u, cy + 15 * u, 8.5f * u, c);
+        fillCircle(cx + 19 * u, cy + 9 * u, 8.5f * u, c);
+        line(cx - 5.5f * u, cy + 15 * u, cx - 5.5f * u, cy - 19 * u, 3.8f * u, c);
+        line(cx + 25.5f * u, cy + 9 * u, cx + 25.5f * u, cy - 25 * u, 3.8f * u, c);
+        line(cx - 5.5f * u, cy - 19 * u, cx + 25.5f * u, cy - 25 * u, 6.5f * u, c);
     } else if (g.kind == K_LIBRARY) {
-        for (int k = 0; k < 6; k++)
-            fillRounded({cx - 29 * u + (k % 3) * 21 * u, cy - 22 * u + (k / 3) * 21 * u, 17 * u, 17 * u}, 3 * u, c);
+        iconSwitchLibrary(cx, cy, u * 1.15f, c);
     } else if (g.kind == K_FOLDER) {
-        fillRounded({cx - 30 * u, cy - 26 * u, 28 * u, 14 * u}, 3 * u, c);
-        fillRounded({cx - 30 * u, cy - 18 * u, 60 * u, 36 * u}, 4 * u, c);
-        drawText(g.name, cx, r.y + r.h - 30, 16, c, 1);
+        fillRounded({cx - 28 * u, cy - 24 * u, 26 * u, 13 * u}, 3 * u, c);
+        fillRounded({cx - 28 * u, cy - 16 * u, 56 * u, 34 * u}, 4 * u, c);
+        drawText(g.name, cx, r.y + r.h - 28, 15, c, 1);
     } else {
         drawText(ellipsize(g.name, 14, false, (int)r.w - 10), cx, cy - 10, 14, c, 1);
     }
 }
 
-static const float SEL_CARD = 132;
+static const float SEL_CARD = 126;
 
 static void renderCarousel() {
-    const float anchor = 64, small = 94, big = SEL_CARD, gap = 12, top = 80;
+    const float anchor = 80, small = 86, big = SEL_CARD, gap = 10;
+    const float top = 86 - 52 * app.cardsAnim;
+    const float rowAlpha = 1.0f - 0.65f * app.cardsAnim;
     int n = (int)gView.size();
     auto weight = [&](int i) { return clampf(1.0f - std::fabs(i - app.gameAnim), 0, 1); };
-    auto width = [&](int i) { return lerpf(small, big, weight(i)); };
+    auto width = [&](int i) { return lerpf(small, big, easeOutCubic(weight(i))); };
 
-    // posicao do item "animado" dentro da fila
+    // posicao do item "animado" dentro da fila, deixando o item anterior espiando a esquerda
     int base = std::max(0, std::min(n - 1, (int)std::floor(app.gameAnim)));
     float frac = app.gameAnim - base;
     float x = anchor - frac * (width(base) + gap);
     int first = base;
-    while (first > 0 && x > -big) {
+    while (first > 0 && x > -small) {
         first--;
         x -= width(first) + gap;
     }
 
-    for (int i = first; i < n && x < SCREEN_W; i++) {
-        float w = width(i), f = weight(i);
-        float alpha = i < app.gameAnim ? clampf(1.0f - (app.gameAnim - i) * 1.4f, 0, 1) : 1.0f;
-        if (alpha > 0.01f) {
-            SDL_FRect r = {x, top, w, w};
-            float rad = lerpf(15, 21, f);
-            if (i == app.game && app.focus == FOCUS_GAMES) glowBorder(r, rad, f);
-            else if (i == app.game) strokeRounded({r.x - 3, r.y - 3, r.w + 6, r.h + 6}, rad + 3, 2, rgba(255, 255, 255, 130));
+    for (int i = first; i < n && x < SCREEN_W + small; i++) {
+        float w = width(i), f = easeOutCubic(weight(i));
+        float alpha = rowAlpha;
+        if (i < app.gameAnim) alpha *= clampf(1.0f - (app.gameAnim - i - 0.35f) * 0.72f, 0.25f, 1.0f);
+        if (x < anchor - 6.0f) alpha *= clampf((x + small) / (anchor + small), 0.18f, 1.0f);
+        if (alpha > 0.02f) {
+            SDL_FRect r = {x, top - 3.0f * f, w, w};
+            float rad = lerpf(13, 18, f);
             drawCard(gItems[gView[i]], r, rad, alpha);
+            if (i == app.game && app.focus == FOCUS_GAMES) {
+                float pulse = 0.5f + 0.5f * std::sin(gTime * 3.0f);
+                strokeRounded({r.x - 1.5f, r.y - 1.5f, r.w + 3.0f, r.h + 3.0f}, rad + 1.5f, 2.0f, rgba(6, 8, 16, (int)(200 * rowAlpha)));
+                strokeRounded({r.x - 4.0f, r.y - 4.0f, r.w + 8.0f, r.h + 8.0f}, rad + 4.0f, 2.4f, rgba(255, 255, 255, (int)((210 + 45 * pulse) * f * rowAlpha)));
+            } else if (i == app.game) {
+                strokeRounded({r.x - 2.5f, r.y - 2.5f, r.w + 5.0f, r.h + 5.0f}, rad + 2.5f, 1.8f, rgba(255, 255, 255, (int)(115 * rowAlpha)));
+            }
         }
         x += w + gap;
     }
 
-    // etiqueta + nome (cacheado para nao recalcular ellipsize toda frame)
+    // etiqueta NSW + nome ao lado inferior do card selecionado (como na referencia PS5)
     const Item& g = *current();
     static u64 lastNameId = 0;
     static std::string lastNameEll;
     if (lastNameId != g.id) {
         lastNameId = g.id;
-        lastNameEll = ellipsize(g.name, 22, false, 760);
+        lastNameEll = ellipsize(g.name, 20, false, 640);
     }
-    float nx = anchor + big + 16;
-    fillRounded({nx, 186, 42, 21}, 5, rgba(255, 255, 255, 240));
-    drawText(g.kind == K_GAME ? "NSW" : g.kind == K_BREW ? "HB" : "APP", nx + 21, 187, 14, DARK, 1, true, false);
-    drawText(lastNameEll, nx + 54, 182, 22, WHITE);
+    float in = easeOutCubic(app.selTime * 3.6f);
+    float nx = anchor + big + 14 + (1.0f - in) * 8.0f;
+    float ny = top + big - 24;
+    float badgeA = in * rowAlpha;
+    fillRounded({nx, ny + 1, 44, 20}, 4, rgba(255, 255, 255, (int)(242 * badgeA)));
+    drawText(g.kind == K_GAME ? "NSW" : g.kind == K_BREW ? "HB" : "APP", nx + 22, ny + 2, 13, rgba(12, 15, 24, (int)(255 * badgeA)), 1, true, false);
+    drawText(lastNameEll, nx + 54, ny - 2, 20, rgba(242, 245, 252, (int)(238 * badgeA)), 0, false, false);
 }
 
 static void renderCard(SDL_FRect r, bool focused, const std::string& title) {
-    if (focused) glowBorder(r, 16, 1.0f);
-    fillRounded(r, 16, rgba(30, 36, 58, focused ? 225 : 175));
-    strokeRounded(r, 16, 1.2f, rgba(255, 255, 255, 40));
-    drawText(title, r.x + 20, r.y + 16, 20, WHITE, 0, true);
+    if (focused) glowBorder(r, 15, 1.0f);
+    fillRounded(r, 15, focused ? rgba(22, 26, 38, 238) : rgba(12, 14, 22, 206));
+    strokeRounded(r, 15, 1.1f, rgba(255, 255, 255, focused ? 76 : 26));
+    if (!title.empty()) drawText(title, r.x + 20, r.y + 18, 17, rgba(228, 232, 244, 230), 0, true);
 }
 
 // tempo de jogo do item selecionado (consulta guardada em cache)
@@ -4753,6 +4801,15 @@ static std::string playTime(const Item& g) {
     return text;
 }
 
+static std::string compactPlayTime(const std::string& pt) {
+    if (pt.empty()) return "";
+    size_t sp = pt.find(' ');
+    if (sp == std::string::npos) return pt;
+    std::string num = pt.substr(0, sp);
+    if (pt.find("min") != std::string::npos) return num + "m";
+    return num + "h";
+}
+
 static void drawFit(SDL_Texture* t, SDL_FRect box, int alpha) {
     int w = 1, h = 1;
     if (!gLogos.getDims(t, w, h)) SDL_QueryTexture(t, nullptr, nullptr, &w, &h);
@@ -4766,57 +4823,98 @@ static void drawFit(SDL_Texture* t, SDL_FRect box, int alpha) {
 
 static void renderDetails() {
     const Item& g = *current();
-    float shift = -78 * app.cardsAnim;
-    float in = clampf(app.selTime * 3.5f, 0.15f, 1);
+    float shift = -76 * app.cardsAnim;
+    float in = easeOutCubic(app.selTime * 3.4f);
+    float slideX = (1.0f - in) * 16.0f;
 
     if (g.kind == K_LIBRARY) return;
     static u64 cachedId = 0;
-    static std::string cachedTitle40, cachedPub16, cachedHex;
+    static std::string cachedTitle38, cachedSub, cachedHex;
     if (cachedId != g.id) {
         cachedId = g.id;
-        cachedTitle40 = ellipsize(g.name, 40, true, 620);
-        cachedPub16 = ellipsize(g.publisher, 16, false, 380);
+        cachedTitle38 = ellipsize(g.name, 38, true, 560);
+        if (!g.publisher.empty()) cachedSub = ellipsize(g.publisher, 18, false, 460);
+        else if (g.kind == K_BREW) cachedSub = "Homebrew para Nintendo Switch";
+        else if (g.kind == K_ALBUM) cachedSub = "Capturas de tela e vídeos do console";
+        else if (g.kind == K_MUSIC) cachedSub = "Trilha e áudio do launcher";
+        else cachedSub = "Nintendo Switch";
         cachedHex = g.kind == K_BREW ? std::string("Homebrew") : "Title ID: " + titleHex(g.id);
     }
+
     SDL_Texture* logo = nullptr;
     bool known = gLogos.get(g.id, logo);
-    SDL_FRect box = {64, 330 + shift, 420, 150};
-    if (logo) drawFit(logo, box, 255);
-    else if (!known) drawText(cachedTitle40, box.x, box.y + 90, 40, WHITE, 0, true);
+    SDL_FRect box = {80 + slideX, 266 + shift, 420, 146};
+    if (logo) drawFit(logo, box, (int)(255 * clampf(in * 1.15f, 0.25f, 1.0f)));
+    else if (!known) drawText(cachedTitle38, box.x, box.y + 84, 38, withAlpha(WHITE, clampf(in, 0.25f, 1.0f)), 0, true);
     else if (g.icon) {
-        SDL_FRect uv = (g.iconW > 0 && g.iconH > 0) ? coverUVDims(g.iconW, g.iconH, 136, 136) : coverUV(g.icon, 136, 136);
-        fillRounded({box.x, box.y + 14, 136, 136}, 18, rgba(255, 255, 255, (int)(255 * in)), g.icon, uv);
+        SDL_FRect uv = (g.iconW > 0 && g.iconH > 0) ? coverUVDims(g.iconW, g.iconH, 128, 128) : coverUV(g.icon, 128, 128);
+        fillRounded({box.x, box.y + 18, 128, 128}, 18, rgba(255, 255, 255, (int)(255 * in)), g.icon, uv);
     }
 
+    // Subtitulo / tagline logo abaixo da logo (como na referencia)
+    drawText(cachedSub, 80 + slideX, 426 + shift, 18, rgba(226, 232, 244, (int)(218 * in)), 0, false, false);
+
+    // Botao principal "Jogar" (vidro escuro quando ocioso, branco elevado no foco)
     bool fp = app.focus == FOCUS_BUTTONS && app.buttonSel == 0;
     bool fm = app.focus == FOCUS_BUTTONS && app.buttonSel == 1;
-    SDL_FRect play = {64, 504 + shift, 236, 60};
-    if (fp) glowBorder(play, 30, 1.0f);
-    fillRounded(play, 30, fp ? WHITE : rgba(255, 255, 255, 225));
-    drawText(g.kind == K_GAME ? "Jogar" : "Abrir", play.x + play.w / 2, play.y + 14, 24, DARK, 1, true, false);
+    float pop = fp ? 2.0f : 0.0f;
+    SDL_FRect play = {80 - pop, 484 + shift - pop, 214 + pop * 2, 54 + pop * 2};
+    if (fp) {
+        glowBorder(play, 28, 1.0f);
+        fillRounded(play, 28, rgba(255, 255, 255, 246));
+        drawText(g.kind == K_GAME ? "Jogar" : "Abrir", play.x + play.w / 2, play.y + 13, 21, DARK, 1, true, false);
+    } else {
+        fillRounded(play, 27, rgba(32, 36, 48, 168));
+        strokeRounded(play, 27, 1.2f, rgba(255, 255, 255, 62));
+        drawText(g.kind == K_GAME ? "Jogar" : "Abrir", play.x + play.w / 2, play.y + 13, 21, rgba(245, 247, 252, 242), 1, true, false);
+    }
 
-    SDL_FRect more = {320, 504 + shift, 60, 60};
-    if (fm) glowBorder(more, 30, 1.0f);
-    fillRounded(more, 30, fm ? WHITE : rgba(255, 255, 255, 50));
-    for (int i = -1; i <= 1; i++) fillCircle(more.x + 30 + i * 12, more.y + 30, 3.5f, fm ? DARK : WHITE);
+    float mpop = fm ? 2.0f : 0.0f;
+    SDL_FRect more = {310 - mpop, 484 + shift - mpop, 54 + mpop * 2, 54 + mpop * 2};
+    if (fm) {
+        glowBorder(more, 28, 1.0f);
+        fillRounded(more, 28, WHITE);
+    } else {
+        fillRounded(more, 27, rgba(32, 36, 48, 168));
+        strokeRounded(more, 27, 1.2f, rgba(255, 255, 255, 62));
+    }
+    for (int i = -1; i <= 1; i++) fillCircle(more.x + more.w / 2 + i * 11, more.y + more.h / 2, 3.2f, fm ? DARK : WHITE);
 
-    float cy = 626 - 108 * app.cardsAnim;
-    SDL_FRect c1 = {64, cy, 420, 150};
-    SDL_FRect c2 = {508, cy, 420, 150};
-    renderCard(c1, app.focus == FOCUS_CARDS && app.cardSel == 0, "Sua atividade");
+    // Badge compacto de horas jogadas no canto inferior direito (igual "2h" da referencia)
     std::string pt = app.selTime > 0.25f ? playTime(g) : "";
-    drawText(!pt.empty() ? pt : std::string("Sem registro"), c1.x + 20, c1.y + 54, 18, rgba(220, 224, 240, 230));
-    drawText(cachedPub16, c1.x + 20, c1.y + 82, 16, rgba(180, 188, 210, 220));
-    drawText(cachedHex, c1.x + 20, c1.y + 108, 16, rgba(180, 188, 210, 220));
+    std::string ptShort = compactPlayTime(pt);
+    if (!ptShort.empty()) {
+        float tw = textWidth(ptShort, 16, true);
+        float pw = tw + 46.0f;
+        SDL_FRect pill = {SCREEN_W - 64.0f - pw, 512.0f + shift, pw, 34.0f};
+        fillRounded(pill, 17.0f, rgba(12, 14, 22, (int)(190 * in)));
+        strokeRounded(pill, 17.0f, 1.0f, rgba(255, 255, 255, (int)(36 * in)));
+        iconClockMini(pill.x + 19.0f, pill.y + 17.0f, 7.5f, rgba(240, 244, 252, (int)(240 * in)));
+        drawText(ptShort, pill.x + 34.0f, pill.y + 8.0f, 16, rgba(245, 248, 255, (int)(245 * in)), 0, true, false);
+    }
 
-    renderCard(c2, app.focus == FOCUS_CARDS && app.cardSel == 1, "Galeria & Capturas");
+    // Cards inferiores espiando no rodape e subindo suavemente ao pressionar Baixo
+    float cy = 610 - 118 * app.cardsAnim;
+    SDL_FRect c1 = {80, cy, 344, 152};
+    SDL_FRect c2 = {446, cy, 408, 152};
+
+    renderCard(c1, app.focus == FOCUS_CARDS && app.cardSel == 0, "");
+    iconJoyConMini(c1.x + 31, c1.y + 34, 1.05f, rgba(235, 240, 250, 235));
+    drawText(!ptShort.empty() ? ptShort : "—", c1.x + 52, c1.y + 23, 21, WHITE, 0, true, false);
+    drawText("Sua atividade", c1.x + 20, c1.y + 62, 17, rgba(210, 218, 234, 225), 0, true, false);
+    drawText(!pt.empty() ? pt : std::string("Sem registro"), c1.x + 20, c1.y + 92, 15, rgba(190, 198, 216, 220), 0, false, false);
+    drawText(cachedHex, c1.x + 20, c1.y + 116, 14, rgba(155, 166, 190, 210), 0, false, false);
+
+    renderCard(c2, app.focus == FOCUS_CARDS && app.cardSel == 1, "");
+    iconAlbumPic(c2.x + 31, c2.y + 31, rgba(235, 240, 250, 235));
+    drawText("Galeria & Capturas", c2.x + 20, c2.y + 62, 17, rgba(226, 232, 244, 235), 0, true, false);
+    drawText("Abrir o Álbum do Switch", c2.x + 20, c2.y + 92, 15, rgba(185, 194, 214, 215), 0, false, false);
     if (app.bgCur) {
-        SDL_FRect th = {c2.x + 20, c2.y + 50, 164, 86};
+        SDL_FRect th = {c2.x + c2.w - 164, c2.y + 18, 146, 116};
         int bw = 0, bh = 0;
         SDL_FRect uv = gWalls.getDims(app.bgCur, bw, bh) ? coverUVDims(bw, bh, th.w, th.h) : coverUV(app.bgCur, th.w, th.h);
-        fillRounded(th, 10, WHITE, app.bgCur, uv);
+        fillRounded(th, 10, rgba(255, 255, 255, 215), app.bgCur, uv);
     }
-    drawText("Abrir o Álbum", c2.x + 204, c2.y + 80, 17, rgba(200, 206, 226, 230));
 }
 
 static void shade(int a);
@@ -5128,6 +5226,8 @@ static void renderHome() {
     if (!app.grid || gTheme == 1) {
         renderBackground();
         drawParticles(0.25f);
+        if (gTheme != 1 && !app.grid && app.cardsAnim > 0.01f)
+            shade((int)(72.0f * app.cardsAnim));
     }
     if (!app.grid) {
         if (gTheme == 1) renderTopPS4();
