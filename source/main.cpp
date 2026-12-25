@@ -1919,6 +1919,99 @@ static std::string clockText() {
     return cached;
 }
 
+static void iconSpeaker(float x, float y, SDL_Color c, bool muted = false) {
+    fillRounded({x - 10, y - 4, 6, 8}, 1.2f, c);
+    SDL_Vertex v[3] = {{{x - 5, y - 4}, c, {0, 0}}, {{x + 2, y - 9}, c, {0, 0}}, {{x + 2, y + 9}, c, {0, 0}}};
+    SDL_RenderGeometry(gRen, nullptr, v, 3, nullptr, 0);
+    if (muted) {
+        line(x + 5, y - 4, x + 11, y + 4, 2.0f, c);
+        line(x + 11, y - 4, x + 5, y + 4, 2.0f, c);
+    } else {
+        line(x + 6, y - 4, x + 6, y + 4, 2.0f, c);
+        line(x + 10, y - 6.5f, x + 10, y + 6.5f, 2.0f, c);
+    }
+}
+
+static void iconMusicNote(float x, float y, SDL_Color c) {
+    fillCircle(x - 4, y + 6, 3.8f, c);
+    line(x - 0.5f, y + 5, x - 0.5f, y - 8, 2.2f, c);
+    line(x - 0.5f, y - 8, x + 8, y - 5, 3.0f, c);
+}
+
+static void iconCube(float x, float y, SDL_Color c) {
+    float r = 10.0f;
+    line(x, y - r, x + r * 0.88f, y - r * 0.48f, 2.0f, c);
+    line(x + r * 0.88f, y - r * 0.48f, x + r * 0.88f, y + r * 0.48f, 2.0f, c);
+    line(x + r * 0.88f, y + r * 0.48f, x, y + r, 2.0f, c);
+    line(x, y + r, x - r * 0.88f, y + r * 0.48f, 2.0f, c);
+    line(x - r * 0.88f, y + r * 0.48f, x - r * 0.88f, y - r * 0.48f, 2.0f, c);
+    line(x - r * 0.88f, y - r * 0.48f, x, y - r, 2.0f, c);
+    line(x, y, x, y + r, 2.0f, c);
+    line(x, y, x + r * 0.88f, y - r * 0.48f, 2.0f, c);
+    line(x, y, x - r * 0.88f, y - r * 0.48f, 2.0f, c);
+}
+
+static void iconStorage(float x, float y, SDL_Color c) {
+    fillRounded({x - 10, y - 8, 20, 6.5f}, 3.0f, c);
+    fillRounded({x - 10, y - 0.5f, 20, 8.5f}, 2.5f, withAlpha(c, 0.72f));
+}
+
+static void iconUserBadge(float x, float y, SDL_Color c) {
+    fillRounded({x - 10, y - 10, 20, 20}, 4.0f, c);
+    SDL_Color d = rgba(18, 20, 32, c.a);
+    fillCircle(x - 3.8f, y - 2.2f, 1.9f, d);
+    fillCircle(x + 3.8f, y - 2.2f, 1.9f, d);
+    line(x - 4.0f, y + 4.0f, x + 4.0f, y + 4.0f, 2.0f, d);
+}
+
+static void iconSun(float x, float y, SDL_Color c) {
+    fillCircle(x, y, 5.2f, c);
+    for (int i = 0; i < 8; i++) {
+        float a = i * PI_F / 4;
+        line(x + std::cos(a) * 8.0f, y + std::sin(a) * 8.0f, x + std::cos(a) * 11.0f, y + std::sin(a) * 11.0f, 2.0f, c);
+    }
+}
+
+static void iconWifi(float x, float y, SDL_Color c) {
+    for (int k = 0; k < 4; k++)
+        fillRounded({x - 10 + k * 6.0f, y + 5 - k * 4.5f, 3.8f, 4 + k * 4.5f}, 1.0f, c);
+}
+
+static void iconKey(float x, float y, SDL_Color c) {
+    strokeCircle(x - 5, y, 5.5f, 2.1f, c);
+    line(x + 0.5f, y, x + 11, y, 2.1f, c);
+    line(x + 7, y, x + 7, y + 4.5f, 2.1f, c);
+    line(x + 10.5f, y, x + 10.5f, y + 3.5f, 2.1f, c);
+}
+
+static void iconBook(float x, float y, SDL_Color c) {
+    strokeRounded({x - 11, y - 8, 11, 16}, 2.0f, 2.0f, c);
+    strokeRounded({x, y - 8, 11, 16}, 2.0f, 2.0f, c);
+}
+
+static void iconSmallPad(float x, float y, SDL_Color c) {
+    fillRounded({x - 12, y - 6, 24, 12}, 5.0f, c);
+    SDL_Color d = rgba(18, 20, 32, c.a);
+    fillCircle(x - 6, y, 2.0f, d);
+    fillCircle(x + 6, y, 2.0f, d);
+}
+
+static void iconBluetooth(float x, float y, SDL_Color c) {
+    line(x, y - 10, x, y + 10, 2.0f, c);
+    line(x, y - 10, x + 7, y - 4, 2.0f, c);
+    line(x + 7, y - 4, x - 6, y + 5, 2.0f, c);
+    line(x, y + 10, x + 7, y + 4, 2.0f, c);
+    line(x + 7, y + 4, x - 6, y - 5, 2.0f, c);
+}
+
+static void iconTrash(float x, float y, SDL_Color c) {
+    line(x - 8, y - 6, x + 8, y - 6, 2.0f, c);
+    line(x - 3, y - 9, x + 3, y - 9, 2.0f, c);
+    strokeRounded({x - 6.5f, y - 5, 13, 14}, 2.0f, 1.9f, c);
+    line(x - 2, y - 2, x - 2, y + 6, 1.5f, c);
+    line(x + 2, y - 2, x + 2, y + 6, 1.5f, c);
+}
+
 // ============================================================================
 //  SteamGridDB: rede e JSON
 // ============================================================================
