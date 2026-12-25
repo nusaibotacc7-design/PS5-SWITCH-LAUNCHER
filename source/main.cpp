@@ -37,6 +37,17 @@
 // ============================================================================
 static const int SCREEN_W = 1280;
 static const int SCREEN_H = 720;
+static int gOutW = 1280;
+static int gOutH = 720;
+static float gRenderScale = 1.0f;
+static int gScalePct = 100;
+static bool gDocked = false;
+static int gTvRes = 0;         // 0=Auto, 1=1080p, 2=720p, 3=480p
+static int gTvUnderscan = 100; // 80..100 (%)
+static bool gDisplayDirty = false;
+static SDL_Rect gViewport = {0, 0, 1280, 720};
+static SDL_atomic_t gTargetWallW = {1280};
+static SDL_atomic_t gTargetWallH = {720};
 static const float PI_F = 3.14159265f;
 
 #define BASE_DIR  "sdmc:/switch/ps5-launcher"
@@ -529,9 +540,69 @@ static void gradientQuad(float x, float y, float w, float h, SDL_Color tl, SDL_C
 // ============================================================================
 static PlFontData gFontData;
 static std::map<int, TTF_Font*> gFonts;
-struct TextTex { SDL_Texture* tex; int w, h; u32 used; };
+struct TextTex { SDL_Texture* tex; int w, h; float lw, lh; u32 used; };
 static std::unordered_map<std::string, TextTex> gTextCache;
+static std::unordered_map<std::string, int> gTextWidthCache;
 static u32 gFrame = 0;
+
+static void reloadExtFont();
+
+static void clearFontCaches() {
+    for (auto& t : gTextCache)
+        if (t.second.tex) SDL_DestroyTexture(t.second.tex);
+    gTextCache.clear();
+    gTextWidthCache.clear();
+    for (auto& f : gFonts)
+        if (f.second) TTF_CloseFont(f.second);
+    gFonts.clear();
+}
+
+static void readTvSettings() {
+    gDocked = (appletGetOperationMode() == AppletOperationMode_Console);
+    bool tempSet = false;
+    if (!gSetSysOk) {
+        if (R_SUCCEEDED(setsysInitialize())) tempSet = true;
+    }
+    if (gSetSysOk || tempSet) {
+        SetSysTvSettings tvs;
+        std::memset(&tvs, 0, sizeof(tvs));
+        if (R_SUCCEEDED(setsysGetTvSettings(&tvs))) {
+            gTvRes = std::max(0, std::min(3, (int)tvs.tv_resolution));
+            if (tvs.underscan >= 80 && tvs.underscan <= 100) gTvUnderscan = (int)tvs.underscan;
+            else gTvUnderscan = 100;
+        }
+        if (tempSet) setsysExit();
+    }
+}
+
+static void desiredOutputSize(int& w, int& h) {
+    if (gDocked && (gTvRes == 0 || gTvRes == 1)) {
+        w = 1920;
+        h = 1080;
+    } else {
+        w = 1280;
+        h = 720;
+    }
+}
+
+static void applyDisplayViewport(bool forceFontReload = false) {
+    if (!gRen) return;
+    int pct = gDocked ? std::max(80, std::min(100, gTvUnderscan)) : 100;
+    int vw = std::max(1, (gOutW * pct) / 100);
+    int vh = std::max(1, (gOutH * pct) / 100);
+    gViewport = {(gOutW - vw) / 2, (gOutH - vh) / 2, vw, vh};
+    float sx = (float)vw / (float)SCREEN_W;
+    float sy = (float)vh / (float)SCREEN_H;
+    int newPct = std::max(50, (int)std::lround(sx * 100.0f));
+    gRenderScale = sx;
+    if (forceFontReload || std::abs(newPct - gScalePct) >= 4) {
+        gScalePct = newPct;
+        clearFontCaches();
+        reloadExtFont();
+    }
+    SDL_RenderSetViewport(gRen, &gViewport);
+    SDL_RenderSetScale(gRen, sx, sy);
+}
 
 static std::string makeTextKey(const std::string& s, int size, bool bold) {
     std::string key;
@@ -546,10 +617,11 @@ static std::string makeTextKey(const std::string& s, int size, bool bold) {
 }
 
 static TTF_Font* font(int size, bool bold) {
-    int key = size * 2 + (bold ? 1 : 0);
+    int px = std::max(8, (int)std::lround(size * gRenderScale));
+    int key = px * 2 + (bold ? 1 : 0);
     auto it = gFonts.find(key);
     if (it != gFonts.end()) return it->second;
-    TTF_Font* f = TTF_OpenFontRW(SDL_RWFromConstMem(gFontData.address, (int)gFontData.size), 1, size);
+    TTF_Font* f = TTF_OpenFontRW(SDL_RWFromConstMem(gFontData.address, (int)gFontData.size), 1, px);
     if (f && bold) TTF_SetFontStyle(f, TTF_STYLE_BOLD);
     gFonts[key] = f;
     return f;
@@ -567,7 +639,8 @@ static const TextTex* textTexture(const std::string& s, int size, bool bold) {
     if (!f) return nullptr;
     SDL_Surface* sf = TTF_RenderUTF8_Blended(f, s.c_str(), WHITE);
     if (!sf) return nullptr;
-    TextTex t = {SDL_CreateTextureFromSurface(gRen, sf), sf->w, sf->h, gFrame};
+    float sc = std::max(0.5f, gRenderScale);
+    TextTex t = {SDL_CreateTextureFromSurface(gRen, sf), sf->w, sf->h, sf->w / sc, sf->h / sc, gFrame};
     SDL_FreeSurface(sf);
     if (!t.tex) return nullptr;
     if (gTextCache.size() > 360) {
@@ -583,34 +656,34 @@ static const TextTex* textTexture(const std::string& s, int size, bool bold) {
 
 static int textWidth(const std::string& s, int size, bool bold = false) {
     if (s.empty()) return 0;
-    static std::unordered_map<std::string, int> cache;
     std::string k = makeTextKey(s, size, bold);
-    auto it = cache.find(k);
-    if (it != cache.end()) return it->second;
+    auto it = gTextWidthCache.find(k);
+    if (it != gTextWidthCache.end()) return it->second;
     int w = 0, h = 0;
     TTF_Font* f = font(size, bold);
     if (f) TTF_SizeUTF8(f, s.c_str(), &w, &h);
-    if (cache.size() > 2500) cache.clear();
-    cache[std::move(k)] = w;
-    return w;
+    int lw = (int)std::lround((float)w / std::max(0.5f, gRenderScale));
+    if (gTextWidthCache.size() > 2500) gTextWidthCache.clear();
+    gTextWidthCache[std::move(k)] = lw;
+    return lw;
 }
 
 // align: 0 = esquerda, 1 = centro, 2 = direita. y = topo do texto.
 static void drawText(const std::string& s, float x, float y, int size, SDL_Color c, int align = 0, bool bold = false, bool shadow = true) {
     const TextTex* t = textTexture(s, size, bold);
     if (!t || c.a == 0) return;
-    if (align == 1) x -= t->w / 2.0f;
-    else if (align == 2) x -= t->w;
-    SDL_Rect d = {(int)std::lround(x), (int)std::lround(y), t->w, t->h};
+    if (align == 1) x -= t->lw * 0.5f;
+    else if (align == 2) x -= t->lw;
+    SDL_FRect d = {x, y, t->lw, t->lh};
     if (shadow) {
-        SDL_Rect sd = {d.x + 1, d.y + 2, d.w, d.h};
+        SDL_FRect sd = {d.x + 1.0f, d.y + 2.0f, d.w, d.h};
         SDL_SetTextureColorMod(t->tex, 0, 0, 0);
         SDL_SetTextureAlphaMod(t->tex, (Uint8)(c.a * 0.45f));
-        SDL_RenderCopy(gRen, t->tex, nullptr, &sd);
+        SDL_RenderCopyF(gRen, t->tex, nullptr, &sd);
     }
     SDL_SetTextureColorMod(t->tex, c.r, c.g, c.b);
     SDL_SetTextureAlphaMod(t->tex, c.a);
-    SDL_RenderCopy(gRen, t->tex, nullptr, &d);
+    SDL_RenderCopyF(gRen, t->tex, nullptr, &d);
 }
 
 static std::string ellipsize(std::string s, int size, bool bold, int maxW) {
@@ -1215,7 +1288,7 @@ static void loadIcon(Item& it, SDL_Surface* original = nullptr) {
             icon = loadSurfaceFromMem(ctl->icon, std::min((size_t)(size - sizeof(ctl->nacp)), sizeof(ctl->icon)));
         std::free(ctl);
     }
-    icon = shrink(icon, 256);
+    icon = shrink(icon, gOutW >= 1920 ? 384 : 256);
     if (icon) {
         it.icon = textureFromSurface(icon);
         if (it.icon) SDL_QueryTexture(it.icon, nullptr, nullptr, &it.iconW, &it.iconH);
@@ -1485,9 +1558,7 @@ struct Wallpapers {
         return SDL_AtomicGet(&((Wallpapers*)self)->quit);
     }
 
-    bool download(u64 id, const std::string& dest) {
-        if (!netReady || (id >> 56) == 0xFF) return false;  // homebrew nao tem arte online automatica
-        std::string url = "https://tinfoil.media/ti/" + titleHex(id) + "/1280/720/";
+    bool downloadUrl(const std::string& url, const std::string& dest) {
         std::string tmp = dest + ".tmp";
         FILE* f = fopen(tmp.c_str(), "wb");
         if (!f) return false;
@@ -1533,6 +1604,15 @@ struct Wallpapers {
         return valid;
     }
 
+    bool download(u64 id, const std::string& dest) {
+        if (!netReady || (id >> 56) == 0xFF) return false;  // homebrew nao tem arte online automatica
+        std::string hex = titleHex(id);
+        if (SDL_AtomicGet(&gTargetWallW) >= 1920) {
+            if (downloadUrl("https://tinfoil.media/ti/" + hex + "/1920/1080/", dest)) return true;
+        }
+        return downloadUrl("https://tinfoil.media/ti/" + hex + "/1280/720/", dest);
+    }
+
     static SDL_Surface* loadScaled(const std::string& path) {
         SDL_Surface* s = IMG_Load(path.c_str());
         if (!s) return nullptr;
@@ -1542,7 +1622,7 @@ struct Wallpapers {
             SDL_FreeSurface(s);
         }
         if (!conv) return nullptr;
-        // Recorta o centro em 16:9 (o que aparece na tela) e limita a 1280x720.
+        // Recorta o centro em 16:9 e limita a resolucao ativa (1920x1080 na dock ou 1280x720).
         SDL_Rect crop = {0, 0, conv->w, conv->h};
         if ((long long)conv->w * 9 > (long long)conv->h * 16) {
             crop.w = std::max(1, (int)((long long)conv->h * 16 / 9));
@@ -1553,8 +1633,10 @@ struct Wallpapers {
         }
         if (crop.x + crop.w > conv->w) crop.w = conv->w - crop.x;
         if (crop.y + crop.h > conv->h) crop.h = conv->h - crop.y;
-        const int outW = std::max(1, std::min(crop.w, SCREEN_W));
-        const int outH = std::max(1, std::min(crop.h, SCREEN_H));
+        const int maxW = std::max(SCREEN_W, SDL_AtomicGet(&gTargetWallW));
+        const int maxH = std::max(SCREEN_H, SDL_AtomicGet(&gTargetWallH));
+        const int outW = std::max(1, std::min(crop.w, maxW));
+        const int outH = std::max(1, std::min(crop.h, maxH));
         if (crop.x == 0 && crop.y == 0 && outW == conv->w && outH == conv->h) return conv;
         SDL_Surface* out = SDL_CreateRGBSurfaceWithFormat(0, outW, outH, 32, SDL_PIXELFORMAT_RGBA32);
         if (!out) {
@@ -2423,7 +2505,7 @@ enum Action {
     ACT_SET_MAIN, ACT_SET_NET, ACT_SET_BT, ACT_SET_DATA, ACT_SET_DATA_APP, ACT_APP_DEL_ASK, ACT_APP_DEL_DO,
     ACT_SAVE_DEL_ASK1, ACT_SAVE_DEL_ASK2, ACT_SAVE_DEL_DO,
     ACT_SET_DISPLAY, ACT_SET_USERS, ACT_SET_SYS, ACT_SET_LAUNCHER,
-    ACT_QHOME_ASK, ACT_QHOME_DO, ACT_APP_RESUME, ACT_APP_CLOSE, ACT_SESSION_AUDIO
+    ACT_QHOME_ASK, ACT_QHOME_DO, ACT_APP_RESUME, ACT_APP_CLOSE, ACT_SESSION_AUDIO, ACT_SCREEN_SIZE
 };
 
 enum SettingsPage {
@@ -2440,6 +2522,8 @@ struct MenuItem {
 struct Menu {
     bool open = false;
     bool full = false;
+    bool runningModal = false;
+    u64 runningId = 0;
     SettingsPage page = SET_NONE;
     std::string title;
     std::vector<std::string> info;
@@ -2496,6 +2580,9 @@ struct App {
     float returnTime = 0;
     float settingsAnim = 0.0f;
     float settingsEnter = 0.0f;
+    float miniMenuAnim = 1.0f;
+    bool screenSizeOpen = false;
+    int screenSizeDraft = 100;
     bool controllersOpen = false;
     int ctrlSel = 0;
     float rumbleTime = 0.0f;
@@ -2565,16 +2652,39 @@ static void refreshView() {
 static void openMenu(const std::string& title, const std::vector<std::string>& info, const std::vector<MenuItem>& items) {
     app.menu.open = true;
     app.menu.full = false;
+    app.menu.runningModal = false;
+    app.menu.runningId = 0;
     app.menu.page = SET_NONE;
     app.menu.title = title;
     app.menu.info = info;
     app.menu.items = items;
     app.menu.sel = 0;
+    app.miniMenuAnim = 0.0f;
+}
+
+static void openRunningGameMenu() {
+    if (!gIsQlaunch || !gHasRunningApp) return;
+    app.menu.open = true;
+    app.menu.full = false;
+    app.menu.runningModal = true;
+    app.menu.runningId = gRunningAppId;
+    app.menu.page = SET_NONE;
+    app.menu.title = ellipsize(gRunningAppName.empty() ? std::string("Jogo em execução") : gRunningAppName, 22, true, 410);
+    app.menu.info = {"Deseja fechar este jogo?"};
+    app.menu.items = {
+        {"Fechar jogo", ACT_APP_CLOSE},
+        {"Continuar jogando", ACT_APP_RESUME},
+        {"Voltar", ACT_CLOSE}
+    };
+    app.menu.sel = 0;
+    app.miniMenuAnim = 0.0f;
 }
 
 static void openFullMenu(SettingsPage page, const std::string& title, const std::vector<std::string>& info, const std::vector<MenuItem>& items, int sel = 0) {
     app.menu.open = true;
     app.menu.full = true;
+    app.menu.runningModal = false;
+    app.menu.runningId = 0;
     app.menu.page = page;
     app.menu.title = title;
     app.menu.info = info;
@@ -2943,7 +3053,8 @@ static void openDisplaySettings(int sel = 0) {
     const char* tvPlans[6] = {"1 hora", "2 horas", "3 horas", "6 horas", "12 horas", "Nunca"};
     int hhIdx = 2, tvIdx = 0;
     const char* tvResNames[4] = {"Automático", "1080p", "720p", "480p"};
-    int tvResIdx = 0;
+    int tvResIdx = gTvRes;
+    int tvUnderscan = gTvUnderscan;
     ColorSetId sysTheme = ColorSetId_Dark;
     if (gSetSysOk) {
         float vv = 1.0f;
@@ -2958,9 +3069,15 @@ static void openDisplaySettings(int sel = 0) {
         std::memset(&tvs, 0, sizeof(tvs));
         if (R_SUCCEEDED(setsysGetTvSettings(&tvs))) {
             tvResIdx = std::max(0, std::min(3, (int)tvs.tv_resolution));
+            if (tvs.underscan >= 80 && tvs.underscan <= 100) tvUnderscan = (int)tvs.underscan;
+            gTvRes = tvResIdx;
+            gTvUnderscan = tvUnderscan;
         }
         setsysGetColorSetId(&sysTheme);
     }
+    std::string activeMode = gDocked
+        ? format("Dock %dx%d", gOutW, gOutH)
+        : format("Portátil %dx%d", gOutW, gOutH);
 
     std::vector<MenuItem> items = {
         {format("Brilho da tela: %d%%", brightPct), ACT_BRIGHTNESS, 0, brightPct},
@@ -2969,7 +3086,8 @@ static void openDisplaySettings(int sel = 0) {
         {gAudio.sfxOn ? "Efeitos sonoros: Ligados" : "Efeitos sonoros: Desligados", ACT_SFX},
         {gAudio.musicOn ? "Música ambiente: Ligada" : "Música ambiente: Desligada", ACT_MUSIC},
         {format("Volume da música: %d%%", gAudio.musicVolPct), ACT_MUSIC_VOL, 0, gAudio.musicVolPct},
-        {std::string("Resolução da TV (Modo Dock): ") + tvResNames[tvResIdx], ACT_TV_RES},
+        {std::string("Resolução da TV (Modo Dock): ") + tvResNames[tvResIdx] + "  [" + activeMode + "]", ACT_TV_RES},
+        {format("Tamanho da tela (TV): %d%%", tvUnderscan), ACT_SCREEN_SIZE},
         {format("Vibração dos controles: %d%%", vibPct), ACT_VIBRATION, 0, vibPct},
         {std::string("Suspensão (Portátil): ") + hhPlans[hhIdx], ACT_SLEEP_HH},
         {std::string("Suspensão (TV): ") + tvPlans[tvIdx], ACT_SLEEP_TV},
@@ -2980,7 +3098,7 @@ static void openDisplaySettings(int sel = 0) {
     if (paused) items.insert(items.begin()+2, MenuItem{"Ativar áudio nesta sessão", ACT_SESSION_AUDIO});
     openFullMenu(SET_DISPLAY, "Tela e Som", {
         paused ? "Áudio do launcher pausado. As preferências estão salvas." :
-                 "Use ← / → nas barras para ajustar brilho, volume, música e vibração."
+                 "Resolução e tamanho da tela salvam direto no sistema (setsys) e ajustam o launcher em tempo real."
     }, items, sel);
 }
 
@@ -3475,7 +3593,7 @@ struct Logos {
                 struct stat st{};
                 const size_t maxBytes = gIsQlaunch ? (8u * 1024 * 1024) : (16u * 1024 * 1024);
                 if (stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && (size_t)st.st_size <= maxBytes)
-                    s = shrink(IMG_Load(p.c_str()), 420);
+                    s = shrink(IMG_Load(p.c_str()), SDL_AtomicGet(&gTargetWallW) >= 1920 ? 640 : 420);
             }
             SDL_LockMutex(l->mtx);
             l->busy = 0;
@@ -3582,6 +3700,21 @@ struct Logos {
             SDL_DestroyTexture(it->second.tex);
         }
         cache.erase(it);
+    }
+
+    void clearMemory() {
+        if (mtx) {
+            SDL_LockMutex(mtx);
+            for (auto& kv : itemGen) kv.second++;
+            wanted = 0;
+            if (surf) { SDL_FreeSurface(surf); surf = nullptr; }
+            hasDone = false;
+            SDL_UnlockMutex(mtx);
+        }
+        for (auto& e : cache)
+            if (e.second.tex) SDL_DestroyTexture(e.second.tex);
+        cache.clear();
+        dims.clear();
     }
 
     void shutdown() {
@@ -3706,6 +3839,8 @@ static void runAction(Action a, int arg) {
     Item* g = current();
     int sel = app.menu.sel;
     app.menu.open = false;
+    app.menu.runningModal = false;
+    app.menu.runningId = 0;
     switch (a) {
         case ACT_PLAY: launchGame(); break;
         case ACT_CLOSE: break;
@@ -3756,10 +3891,22 @@ static void runAction(Action a, int arg) {
                 const char* names[4] = {"Automático", "1080p", "720p", "480p"};
                 tvs.tv_resolution = (s32)next;
                 rc = setsysSetTvSettings(&tvs);
-                if (R_SUCCEEDED(rc)) app.showToast(std::string("Resolução da TV: ") + names[next]);
+                if (R_SUCCEEDED(rc)) {
+                    gTvRes = next;
+                    gDocked = (appletGetOperationMode() == AppletOperationMode_Console);
+                    gDisplayDirty = true;
+                    app.showToast(std::string("Resolução da TV: ") + names[next]);
+                }
             }
             if (R_FAILED(rc)) app.showToast(format("Sem permissão p/ resolução TV (0x%X)", rc));
             openDisplaySettings(sel);
+            break;
+        }
+        case ACT_SCREEN_SIZE: {
+            readTvSettings();
+            app.screenSizeDraft = std::max(80, std::min(100, gTvUnderscan));
+            app.screenSizeOpen = true;
+            app.menu.open = true; // mantem contexto de retorno para Tela e Som
             break;
         }
         case ACT_VOLUME: {
@@ -4235,13 +4382,65 @@ static void handleInput(u64 k) {
         return;
     }
     if (k & HidNpadButton_Plus) {
-        if (!gIsQlaunch) app.running = false;
+        if (!gIsQlaunch) {
+            app.running = false;
+        } else if (gHasRunningApp && app.screen == SCR_HOME && !app.menu.open &&
+                   !app.picker && !app.controllersOpen && !app.screenSizeOpen &&
+                   app.albumPos < 0 && current() && current()->id == gRunningAppId) {
+            gAudio.play(SFX_SELECT);
+            openRunningGameMenu();
+        }
         return;
     }
     if (app.launchTime > 0) return;
 
     if (gJob.busy()) {
         if (b) SDL_AtomicSet(&gJob.cancel, 1);
+        return;
+    }
+    if (app.screenSizeOpen) {
+        int delta = 0;
+        if (left || (k & HidNpadButton_L)) delta = -1;
+        else if (right || (k & HidNpadButton_R)) delta = 1;
+        if (delta != 0) {
+            int next = std::max(80, std::min(100, app.screenSizeDraft + delta));
+            if (next != app.screenSizeDraft) {
+                app.screenSizeDraft = next;
+                gTvUnderscan = next;
+                applyDisplayViewport();
+                gAudio.play(SFX_MOVE);
+            }
+        } else if (a) {
+            Result rc = MAKERESULT(Module_Libnx, 1);
+            if (gSetSysOk) {
+                SetSysTvSettings tvs;
+                std::memset(&tvs, 0, sizeof(tvs));
+                rc = setsysGetTvSettings(&tvs);
+                if (R_SUCCEEDED(rc)) {
+                    tvs.underscan = (u32)app.screenSizeDraft;
+                    rc = setsysSetTvSettings(&tvs);
+                }
+            }
+            if (R_SUCCEEDED(rc)) {
+                gTvUnderscan = app.screenSizeDraft;
+                applyDisplayViewport(true);
+                app.showToast(format("Tamanho da tela salvo: %d%%", app.screenSizeDraft));
+                gAudio.play(SFX_SELECT);
+            } else {
+                readTvSettings();
+                applyDisplayViewport(true);
+                app.showToast(format("Sem permissão p/ tamanho da tela (0x%X)", rc));
+                gAudio.play(SFX_BACK);
+            }
+            app.screenSizeOpen = false;
+            openDisplaySettings(app.menu.sel);
+        } else if (b) {
+            readTvSettings();
+            applyDisplayViewport(true);
+            app.screenSizeOpen = false;
+            gAudio.play(SFX_BACK);
+            openDisplaySettings(app.menu.sel);
+        }
         return;
     }
     if (app.controllersOpen) {
@@ -4326,7 +4525,11 @@ static void handleInput(u64 k) {
                     break;
                 case SET_DATA_APP: openDataSettings(); break;
                 case SET_USER_DETAIL: openUsersSettings(); break;
-                default: app.menu.open = false; break;
+                default:
+                    app.menu.open = false;
+                    app.menu.runningModal = false;
+                    app.menu.runningId = 0;
+                    break;
             }
         } else if (a && n) {
             MenuItem m = app.menu.items[app.menu.sel];
@@ -4445,13 +4648,8 @@ static void handleInput(u64 k) {
         else app.focus = FOCUS_GAMES;
         return;
     }
-    if (gIsQlaunch && gHasRunningApp) {
-        if (k & HidNpadButton_X) {
-            gAudio.play(SFX_BACK);
-            runAction(ACT_APP_CLOSE, 0);
-            return;
-        }
-        if (a && app.focus == FOCUS_GAMES) {
+    if (gIsQlaunch && gHasRunningApp && current() && current()->id == gRunningAppId) {
+        if (a && (app.focus == FOCUS_GAMES || (app.focus == FOCUS_BUTTONS && app.buttonSel == 0))) {
             gAudio.play(SFX_SELECT);
             runAction(ACT_APP_RESUME, 0);
             return;
@@ -4555,6 +4753,8 @@ static void update(float dt) {
             first = std::max(0, (int)app.menu.items.size() - visible);
         app.settingsAnim = approachf(app.settingsAnim, (float)(app.menu.sel - first), 16.0f, dt);
         app.settingsEnter = approachf(app.settingsEnter, 1.0f, 10.0f, dt);
+    } else if (app.menu.open && !app.menu.full) {
+        app.miniMenuAnim = approachf(app.miniMenuAnim, 1.0f, 14.0f, dt);
     }
     app.hx = approachf(app.hx, (float)(app.game % 18 % 6), 18, dt);
     app.hy = approachf(app.hy, (float)(app.game % 18 / 6), 18, dt);
@@ -4568,6 +4768,11 @@ static void update(float dt) {
 
     if (gHasRunningApp && appletApplicationCheckFinished(&gRunningApp)) {
         clearRunningApp();
+        if (app.menu.open && app.menu.runningModal) {
+            app.menu.open = false;
+            app.menu.runningModal = false;
+            app.menu.runningId = 0;
+        }
         gQlaunchNeedForeground = true;
     }
 
@@ -4669,6 +4874,19 @@ static void update(float dt) {
 static TTF_Font* gExtFont = nullptr;
 static std::map<u16, SDL_Texture*> gGlyphs;
 
+static void reloadExtFont() {
+    for (auto& kv : gGlyphs)
+        if (kv.second) SDL_DestroyTexture(kv.second);
+    gGlyphs.clear();
+    if (gExtFont) { TTF_CloseFont(gExtFont); gExtFont = nullptr; }
+    if (!gFontData.address) return;
+    PlFontData ext;
+    if (R_SUCCEEDED(plGetSharedFontByType(&ext, PlSharedFontType_NintendoExt))) {
+        int px = std::max(10, (int)std::lround(22.0f * gRenderScale));
+        gExtFont = TTF_OpenFontRW(SDL_RWFromConstMem(ext.address, (int)ext.size), 1, px);
+    }
+}
+
 static float drawGlyph(u16 code, float x, float y) {
     if (!gExtFont) return 0;
     SDL_Texture*& t = gGlyphs[code];
@@ -4680,9 +4898,10 @@ static float drawGlyph(u16 code, float x, float y) {
     }
     int w = 0, h = 0;
     if (!t || SDL_QueryTexture(t, nullptr, nullptr, &w, &h) != 0) return 0;
-    SDL_Rect d = {(int)x, (int)y, w, h};
-    SDL_RenderCopy(gRen, t, nullptr, &d);
-    return (float)w;
+    float sc = std::max(0.5f, gRenderScale);
+    SDL_FRect d = {x, y, (float)w / sc, (float)h / sc};
+    SDL_RenderCopyF(gRen, t, nullptr, &d);
+    return (float)w / sc;
 }
 
 // dicas alinhadas a direita: {glifo, texto}
@@ -4697,7 +4916,7 @@ static void drawHints(const std::vector<std::pair<u16, const char*>>& hints) {
     }
 }
 
-static const u16 GLYPH_A = 0xE0E0, GLYPH_B = 0xE0E1, GLYPH_X = 0xE0E2, GLYPH_Y = 0xE0E3;
+static const u16 GLYPH_A = 0xE0E0, GLYPH_B = 0xE0E1, GLYPH_X = 0xE0E2, GLYPH_Y = 0xE0E3, GLYPH_PLUS = 0xE0EF;
 
 // ============================================================================
 //  Renderizacao: perfis
@@ -4898,6 +5117,20 @@ static void drawCard(const Item& g, SDL_FRect r, float rad, float alpha) {
 
 static const float SEL_CARD = 126;
 
+static void drawRunningBadge(float cx, float y, float alpha, bool compact = false) {
+    if (alpha <= 0.02f) return;
+    float pulse = 0.65f + 0.35f * std::sin(gTime * 3.0f);
+    const char* txt = "Em execução";
+    int fsz = compact ? 12 : 13;
+    float tw = (float)textWidth(txt, fsz, true);
+    float pw = tw + (compact ? 22.0f : 26.0f);
+    float ph = compact ? 20.0f : 22.0f;
+    SDL_FRect pill = {cx - pw * 0.5f, y, pw, ph};
+    fillRounded(pill, ph * 0.5f, rgba(14, 18, 28, (int)(218 * alpha)));
+    fillCircle(pill.x + (compact ? 9.0f : 11.0f), pill.y + ph * 0.5f, compact ? 3.0f : 3.4f, rgba(72, 232, 168, (int)(255 * alpha * pulse)));
+    drawText(txt, pill.x + (compact ? 16.0f : 19.0f), pill.y + (compact ? 2.5f : 3.0f), fsz, rgba(240, 246, 255, (int)(242 * alpha)), 0, true, false);
+}
+
 static void renderCarousel() {
     float wake = easeOutCubic(app.unlockAnim);
     const float anchor = 80, small = 86, big = SEL_CARD, gap = 10;
@@ -4925,13 +5158,17 @@ static void renderCarousel() {
         if (alpha > 0.02f) {
             SDL_FRect r = {x, top - 3.0f * f, w, w};
             float rad = lerpf(13, 18, f);
-            drawCard(gItems[gView[i]], r, rad, alpha);
+            const Item& item = gItems[gView[i]];
+            drawCard(item, r, rad, alpha);
             if (i == app.game && app.focus == FOCUS_GAMES) {
                 float pulse = 0.5f + 0.5f * std::sin(gTime * 3.0f);
                 strokeRounded({r.x - 1.5f, r.y - 1.5f, r.w + 3.0f, r.h + 3.0f}, rad + 1.5f, 2.0f, rgba(6, 8, 16, (int)(200 * rowAlpha)));
                 strokeRounded({r.x - 4.0f, r.y - 4.0f, r.w + 8.0f, r.h + 8.0f}, rad + 4.0f, 2.4f, rgba(255, 255, 255, (int)((210 + 45 * pulse) * f * rowAlpha)));
             } else if (i == app.game) {
                 strokeRounded({r.x - 2.5f, r.y - 2.5f, r.w + 5.0f, r.h + 5.0f}, rad + 2.5f, 1.8f, rgba(255, 255, 255, (int)(115 * rowAlpha)));
+            }
+            if (gIsQlaunch && gHasRunningApp && item.id == gRunningAppId) {
+                drawRunningBadge(r.x + r.w * 0.5f, r.y + r.h + (i == app.game ? 10.0f : 7.0f), alpha, i != app.game);
             }
         }
         x += w + gap;
@@ -5002,15 +5239,17 @@ static void drawFit(SDL_Texture* t, SDL_FRect box, int alpha) {
 static void renderDetails() {
     const Item& g = *current();
     float wake = easeOutCubic(app.unlockAnim);
-    float shift = -76 * app.cardsAnim + (1.0f - wake) * 26.0f;
+    float shift = -108 * app.cardsAnim + (1.0f - wake) * 26.0f;
     float in = easeOutCubic(app.selTime * 3.4f) * wake;
     float slideX = (1.0f - in) * 16.0f;
 
     if (g.kind == K_LIBRARY) return;
     static u64 cachedId = 0;
+    static int cachedScalePct = 0;
     static std::string cachedTitle38, cachedSub, cachedHex;
-    if (cachedId != g.id) {
+    if (cachedId != g.id || cachedScalePct != gScalePct) {
         cachedId = g.id;
+        cachedScalePct = gScalePct;
         cachedTitle38 = ellipsize(g.name, 38, true, 560);
         if (!g.publisher.empty()) cachedSub = ellipsize(g.publisher, 18, false, 460);
         else if (g.kind == K_BREW) cachedSub = "Homebrew para Nintendo Switch";
@@ -5022,33 +5261,35 @@ static void renderDetails() {
 
     SDL_Texture* logo = nullptr;
     bool known = gLogos.get(g.id, logo);
-    SDL_FRect box = {80 + slideX, 266 + shift, 420, 146};
+    SDL_FRect box = {80 + slideX, 370 + shift, 420, 124};
     if (logo) drawFit(logo, box, (int)(255 * clampf(in * 1.15f, 0.25f, 1.0f)));
-    else if (!known) drawText(cachedTitle38, box.x, box.y + 84, 38, withAlpha(WHITE, clampf(in, 0.25f, 1.0f)), 0, true);
+    else if (!known) drawText(cachedTitle38, box.x, box.y + 66, 38, withAlpha(WHITE, clampf(in, 0.25f, 1.0f)), 0, true);
     else if (g.icon) {
-        SDL_FRect uv = (g.iconW > 0 && g.iconH > 0) ? coverUVDims(g.iconW, g.iconH, 128, 128) : coverUV(g.icon, 128, 128);
-        fillRounded({box.x, box.y + 18, 128, 128}, 18, rgba(255, 255, 255, (int)(255 * in)), g.icon, uv);
+        SDL_FRect uv = (g.iconW > 0 && g.iconH > 0) ? coverUVDims(g.iconW, g.iconH, 116, 116) : coverUV(g.icon, 116, 116);
+        fillRounded({box.x, box.y + 4, 116, 116}, 18, rgba(255, 255, 255, (int)(255 * in)), g.icon, uv);
     }
 
-    // Subtitulo / tagline logo abaixo da logo (como na referencia)
-    drawText(cachedSub, 80 + slideX, 426 + shift, 18, rgba(226, 232, 244, (int)(218 * in)), 0, false, false);
+    // Subtitulo / tagline logo abaixo da logo (mais baixo para valorizar o fundo)
+    drawText(cachedSub, 80 + slideX, 504 + shift, 18, rgba(226, 232, 244, (int)(218 * in)), 0, false, false);
 
-    // Botao principal "Jogar" (estilo PS5 puro: SEM contorno)
+    // Botao principal "Jogar" / "Retomar" (estilo PS5 puro: SEM contorno)
+    const bool isRunGame = (gIsQlaunch && gHasRunningApp && g.id == gRunningAppId);
+    const char* playLbl = isRunGame ? "Retomar" : (g.kind == K_GAME ? "Jogar" : "Abrir");
     bool fp = app.focus == FOCUS_BUTTONS && app.buttonSel == 0;
     bool fm = app.focus == FOCUS_BUTTONS && app.buttonSel == 1;
     float pop = fp ? 2.5f : 0.0f;
-    SDL_FRect play = {80 - pop, 484 + shift - pop, 214 + pop * 2, 54 + pop * 2};
+    SDL_FRect play = {80 - pop, 546 + shift - pop, 214 + pop * 2, 54 + pop * 2};
     if (fp) {
         fillRounded(play, 28, rgba(255, 255, 255, (int)(248 * wake)));
-        drawText(g.kind == K_GAME ? "Jogar" : "Abrir", play.x + play.w / 2, play.y + 13, 21, rgba(16, 18, 28, (int)(255 * wake)), 1, true, false);
+        drawText(playLbl, play.x + play.w / 2, play.y + 13, 21, rgba(16, 18, 28, (int)(255 * wake)), 1, true, false);
     } else {
         fillRounded(play, 27, rgba(36, 40, 54, (int)(178 * wake)));
-        drawText(g.kind == K_GAME ? "Jogar" : "Abrir", play.x + play.w / 2, play.y + 13, 21, rgba(245, 247, 252, (int)(242 * wake)), 1, true, false);
+        drawText(playLbl, play.x + play.w / 2, play.y + 13, 21, rgba(245, 247, 252, (int)(242 * wake)), 1, true, false);
     }
 
     // Botao "..." (estilo PS5 puro: SEM contorno)
     float mpop = fm ? 2.5f : 0.0f;
-    SDL_FRect more = {310 - mpop, 484 + shift - mpop, 54 + mpop * 2, 54 + mpop * 2};
+    SDL_FRect more = {310 - mpop, 546 + shift - mpop, 54 + mpop * 2, 54 + mpop * 2};
     fillRounded(more, 28, fm ? rgba(255, 255, 255, (int)(248 * wake)) : rgba(36, 40, 54, (int)(178 * wake)));
     for (int i = -1; i <= 1; i++)
         fillCircle(more.x + more.w / 2 + i * 11, more.y + more.h / 2, 3.2f, fm ? rgba(16, 18, 28, (int)(255 * wake)) : rgba(255, 255, 255, (int)(240 * wake)));
@@ -5059,14 +5300,14 @@ static void renderDetails() {
     if (!ptShort.empty()) {
         float tw = textWidth(ptShort, 16, true);
         float pw = tw + 46.0f;
-        SDL_FRect pill = {SCREEN_W - 64.0f - pw, 512.0f + shift, pw, 34.0f};
+        SDL_FRect pill = {SCREEN_W - 64.0f - pw, 564.0f + shift, pw, 34.0f};
         fillRounded(pill, 17.0f, rgba(16, 18, 28, (int)(192 * in)));
         iconClockMini(pill.x + 19.0f, pill.y + 17.0f, 7.5f, rgba(240, 244, 252, (int)(240 * in)));
         drawText(ptShort, pill.x + 34.0f, pill.y + 8.0f, 16, rgba(245, 248, 255, (int)(245 * in)), 0, true, false);
     }
 
     // Cards inferiores espiando no rodape e subindo suavemente ao pressionar Baixo
-    float cy = 610 - 118 * app.cardsAnim + (1.0f - wake) * 42.0f;
+    float cy = 646 - 134 * app.cardsAnim + (1.0f - wake) * 42.0f;
     SDL_FRect c1 = {80, cy, 344, 152};
     SDL_FRect c2 = {446, cy, 408, 152};
 
@@ -5103,12 +5344,17 @@ static void renderGrid() {
     float x0 = 140, y0 = 92 + 40 * (1 - app.enter), step = 170;
     for (int i = first; i < n && i < first + 18; i++) {
         if (i == app.game) continue;
+        const Item& it = gItems[gView[i]];
         SDL_FRect r = {x0 + (i - first) % 6 * step, y0 + (i - first) / 6 * step, 150, 150};
-        drawCard(gItems[gView[i]], r, gTheme == 1 ? 4 : 18, app.enter);
+        drawCard(it, r, gTheme == 1 ? 4 : 18, app.enter);
+        if (gIsQlaunch && gHasRunningApp && it.id == gRunningAppId)
+            drawRunningBadge(r.x + r.w * 0.5f, r.y + r.h - 24.0f, app.enter, true);
     }
     SDL_FRect h = {x0 + app.hx * step - 6, y0 + app.hy * step - 6, 162, 162};
     glowBorder(h, gTheme == 1 ? 6 : 22, 1.0f);
     drawCard(*current(), h, gTheme == 1 ? 6 : 22, 1.0f);
+    if (gIsQlaunch && gHasRunningApp && current()->id == gRunningAppId)
+        drawRunningBadge(h.x + h.w * 0.5f, h.y + h.h + 4.0f, 1.0f, true);
     static u64 lastGridId = 0;
     static std::string lastGridName;
     if (lastGridId != current()->id) {
@@ -5163,10 +5409,13 @@ static void renderClassic() {
         float w = lerpf(small, big, clampf(1 - std::fabs(d), 0, 1));
         float x = anchor + slide + d * (small + gap) + clampf(d, 0, 1) * (big - small);
         if (x + w < 0 || x > SCREEN_W) continue;
-        drawCard(gItems[gView[i]], {x, top, w, w}, 3, app.enter);
+        const Item& it = gItems[gView[i]];
+        drawCard(it, {x, top, w, w}, 3, app.enter);
+        if (gIsQlaunch && gHasRunningApp && it.id == gRunningAppId)
+            drawRunningBadge(x + w * 0.5f, top + w + (i == app.game ? 48.0f : 6.0f), app.enter, i != app.game);
         if (i != app.game) continue;
         fillRounded({x, top + w, w, 44}, 2, rgba(0, 0, 0, 110));
-        drawText(current()->kind == K_GAME ? "Iniciar" : "Abrir", x + w / 2, top + w + 9, 21, WHITE, 1);
+        drawText((gIsQlaunch && gHasRunningApp && it.id == gRunningAppId) ? "Retomar" : (current()->kind == K_GAME ? "Iniciar" : "Abrir"), x + w / 2, top + w + 9, 21, WHITE, 1);
         if (app.focus == FOCUS_GAMES) glowBorder({x, top, w, w + 44}, 3, 1.0f);
     }
     const Item& g = *current();
@@ -5415,7 +5664,10 @@ static void renderHome() {
     } else {
         renderCarousel();
         renderDetails();
-        drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Grade"}});
+        if (gIsQlaunch && gHasRunningApp && current()->id == gRunningAppId)
+            drawHints({{GLYPH_A, "Retomar"}, {GLYPH_PLUS, "Fechar jogo"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Grade"}});
+        else
+            drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Grade"}});
     }
     if (gTheme != 1 && !app.grid && app.unlockAnim < 0.995f) {
         // Animacao suave saindo do modo repouso: veu escuro + onda circular Switch dissolvendo
@@ -5423,16 +5675,6 @@ static void renderHome() {
         float rem = 1.0f - u;
         shade((int)(rem * 195.0f));
         strokeCircle(SCREEN_W * 0.5f, 342.0f, 102.0f + u * 520.0f, 2.5f, rgba(210, 228, 255, (int)(rem * 140.0f)));
-    }
-    if (gIsQlaunch && gHasRunningApp && !app.grid) {
-        float pulse = 0.65f + 0.35f * std::sin(gTime * 3.2f);
-        SDL_FRect bar = {SCREEN_W / 2.0f - 335.0f, 78.0f, 670.0f, 40.0f};
-        fillRounded(bar, 20.0f, rgba(10, 16, 22, 222));
-        strokeRounded(bar, 20.0f, 1.4f, rgba(52, 224, 162, (int)(175 * pulse)));
-        fillCircle(bar.x + 22.0f, bar.y + 20.0f, 5.5f, rgba(52, 224, 162, 255));
-        std::string runLabel = "Jogo em execução: " + ellipsize(gRunningAppName, 17, true, 260);
-        drawText(runLabel, bar.x + 38.0f, bar.y + 10.0f, 17, WHITE, 0, true, false);
-        drawText("A: Retomar   |   X: Fechar jogo", bar.x + bar.w - 20.0f, bar.y + 11.0f, 16, rgba(190, 238, 220, 240), 2, false, false);
     }
 }
 
@@ -5507,7 +5749,36 @@ static void renderOverlays() {
         drawText(gJob.apply ? "Salvando imagem..." : "Buscando no SteamGridDB...", SCREEN_W / 2, 400, 22, WHITE, 1);
         drawHints({{GLYPH_B, "Cancelar"}});
     }
-    if (app.menu.open && app.menu.full && gTheme == 1) {
+    if (app.screenSizeOpen) {
+        // Tela interativa "Ajustar tamanho da tela" (estilo Switch/PS5, ao vivo no viewport)
+        gradientQuad(0, 0, SCREEN_W, SCREEN_H, rgba(10, 14, 24, 242), rgba(8, 12, 22, 242), rgba(6, 9, 18, 246), rgba(8, 11, 20, 246));
+        const float m = 18.0f, arm = 66.0f, th = 6.0f;
+        const SDL_Color white = rgba(255, 255, 255, 245);
+        fillRounded({m, m, arm, th}, 3.0f, white);
+        fillRounded({m, m, th, arm}, 3.0f, white);
+        fillRounded({SCREEN_W - m - arm, m, arm, th}, 3.0f, white);
+        fillRounded({SCREEN_W - m - th, m, th, arm}, 3.0f, white);
+        fillRounded({m, SCREEN_H - m - th, arm, th}, 3.0f, white);
+        fillRounded({m, SCREEN_H - m - arm, th, arm}, 3.0f, white);
+        fillRounded({SCREEN_W - m - arm, SCREEN_H - m - th, arm, th}, 3.0f, white);
+        fillRounded({SCREEN_W - m - th, SCREEN_H - m - arm, th, arm}, 3.0f, white);
+
+        drawText("Tamanho da tela", SCREEN_W * 0.5f, 190.0f, 34, WHITE, 1, true, false);
+        drawText(format("%d%%", app.screenSizeDraft), SCREEN_W * 0.5f, 260.0f, 76, WHITE, 1, true, false);
+        const float sw = 420.0f, sx = (SCREEN_W - sw) * 0.5f, sy = 376.0f;
+        float t = clampf((app.screenSizeDraft - 80.0f) / 20.0f, 0.0f, 1.0f);
+        fillRounded({sx, sy, sw, 10.0f}, 5.0f, rgba(255, 255, 255, 48));
+        fillRounded({sx, sy, sw * t, 10.0f}, 5.0f, rgba(255, 255, 255, 238));
+        fillCircle(sx + sw * t, sy + 5.0f, 11.0f, WHITE);
+        drawText("80%", sx, sy + 20.0f, 16, rgba(195, 206, 228, 220), 0, false, false);
+        drawText("100%", sx + sw, sy + 20.0f, 16, rgba(195, 206, 228, 220), 2, false, false);
+
+        drawText("Use ← / → (ou L / R) até as marcas brancas encostarem nas bordas da TV.", SCREEN_W * 0.5f, 444.0f, 20, rgba(220, 228, 245, 230), 1, false, false);
+        if (!gDocked) {
+            drawText("Modo Portátil ativo — o valor salvo é aplicado automaticamente no Modo Dock.", SCREEN_W * 0.5f, 482.0f, 17, rgba(180, 196, 225, 200), 1, false, false);
+        }
+        drawHints({{GLYPH_A, "Salvar"}, {GLYPH_B, "Cancelar"}});
+    } else if (app.menu.open && app.menu.full && gTheme == 1) {
         drawAtmosphere();
         const Menu& m = app.menu;
         iconGear(108, 66, WHITE);
@@ -5594,7 +5865,7 @@ static void renderOverlays() {
                 case ACT_SFX: case ACT_VOLUME: iconSpeaker(ix, iy, c, !gAudio.sfxOn && act == ACT_SFX); break;
                 case ACT_MUSIC: case ACT_MUSIC_VOL: iconMusicNote(ix, iy, c); break;
                 case ACT_THEME: case ACT_COLOR: case ACT_SYS_THEME: case ACT_SET_LAUNCHER: case ACT_TV_RES: iconCube(ix, iy, c); break;
-                case ACT_BRIGHTNESS: case ACT_AUTOBRIGHT: case ACT_SET_DISPLAY: iconSun(ix, iy, c); break;
+                case ACT_BRIGHTNESS: case ACT_AUTOBRIGHT: case ACT_SET_DISPLAY: case ACT_SCREEN_SIZE: iconSun(ix, iy, c); break;
                 case ACT_CONTROLLERS: case ACT_VIBRATION: iconSmallPad(ix, iy, c); break;
                 case ACT_NET: case ACT_SET_NET: case ACT_AIRPLANE: case ACT_WIFI_MANUAL: case ACT_WIFI_APPLET: iconWifi(ix, iy, c); break;
                 case ACT_SET_BT: case ACT_BT_TOGGLE: case ACT_BT_PROBE: iconBluetooth(ix, iy, c); break;
@@ -5635,28 +5906,78 @@ static void renderOverlays() {
         drawGlyph(GLYPH_B, backCap.x + 28.0f, backCap.y + 18.0f);
         drawText("Voltar", backCap.x + 62.0f, backCap.y + 16.0f, 21, withAlpha(WHITE, e), 0, false, false);
     } else if (app.menu.open) {
-        shade(170);
         const Menu& m = app.menu;
-        const int visible = 8;
-        int count = std::min((int)m.items.size(), visible);
-        int first = std::max(0, m.sel - visible + 1);
-        float h = 100 + m.info.size() * 34.0f + count * 56.0f + 16;
-        SDL_FRect p = {340, (SCREEN_H - h) / 2, 600, h};
-        fillRounded(p, 22, rgba(24, 28, 46, 248));
-        strokeRounded(p, 22, 1.2f, rgba(255, 255, 255, 50));
-        drawText(m.title, SCREEN_W / 2, p.y + 28, 30, WHITE, 1, true);
-        float y = p.y + 90;
-        for (const auto& s : m.info) {
-            drawText(s, p.x + 32, y, 20, rgba(210, 216, 235, 240));
-            y += 34;
-        }
-        for (int i = first; i < first + count; i++) {
-            bool sel = i == m.sel;
-            SDL_FRect r = {p.x + 24, y + 4, p.w - 48, 48};
-            if (sel) glowBorder(r, 24, 0.8f);
-            fillRounded(r, 24, sel ? WHITE : rgba(255, 255, 255, 24));
-            drawText(m.items[i].label, SCREEN_W / 2, r.y + 10, 21, sel ? DARK : WHITE, 1, false, !sel);
-            y += 56;
+        float e = (gTheme != 1) ? easeOutCubic(app.miniMenuAnim) : 1.0f;
+        shade((int)(185 * e));
+        if (gTheme != 1) {
+            // Mini menu com estetica pura do PS5 (vidro escuro fosco, SEM contorno, botoes pill brancos no foco)
+            const int visible = 8;
+            int count = std::min((int)m.items.size(), visible);
+            int first = std::max(0, m.sel - visible + 1);
+            float headerH = m.runningModal ? 116.0f : 78.0f;
+            float infoH = (float)m.info.size() * 30.0f;
+            float btnH = 52.0f, btnGap = 12.0f;
+            float h = headerH + infoH + count * (btnH + btnGap) + 28.0f;
+            float pw = m.runningModal ? 540.0f : 560.0f;
+            float yOff = (1.0f - e) * 20.0f;
+            SDL_FRect p = {(SCREEN_W - pw) * 0.5f, (SCREEN_H - h) * 0.5f + yOff, pw, h};
+            glow(p.x + p.w * 0.5f, p.y + p.h * 0.5f, p.w * 1.15f, p.h * 1.25f, rgba(12, 16, 28, (int)(90 * e)));
+            fillRounded(p, 26.0f, rgba(20, 24, 38, (int)(242 * e)));
+            float y = p.y + 30.0f;
+            if (m.runningModal) {
+                Item* runIt = nullptr;
+                for (auto& it : gItems) {
+                    if (it.id == m.runningId) { runIt = &it; break; }
+                }
+                if (runIt) {
+                    drawCard(*runIt, {p.x + 32.0f, y, 68.0f, 68.0f}, 14.0f, e);
+                }
+                float tx = runIt ? (p.x + 118.0f) : (p.x + 32.0f);
+                float pulse = 0.65f + 0.35f * std::sin(gTime * 3.0f);
+                fillCircle(tx + 5.0f, y + 12.0f, 4.5f, rgba(72, 232, 168, (int)(255 * e * pulse)));
+                drawText("Em execução", tx + 16.0f, y + 2.0f, 15, rgba(178, 238, 214, (int)(235 * e)), 0, true, false);
+                drawText(m.title, tx, y + 28.0f, 24, withAlpha(WHITE, e), 0, true, false);
+                y += 86.0f;
+            } else {
+                drawText(m.title, SCREEN_W * 0.5f, y, 26, withAlpha(WHITE, e), 1, true, false);
+                y += 48.0f;
+            }
+            for (const auto& s : m.info) {
+                drawText(s, m.runningModal ? (p.x + 34.0f) : (SCREEN_W * 0.5f), y, 18, rgba(208, 216, 234, (int)(222 * e)), m.runningModal ? 0 : 1, false, false);
+                y += 30.0f;
+            }
+            y += 6.0f;
+            for (int i = first; i < first + count; i++) {
+                bool sel = i == m.sel;
+                float pop = sel ? 2.0f : 0.0f;
+                SDL_FRect r = {p.x + 30.0f - pop, y - pop, p.w - 60.0f + pop * 2.0f, btnH + pop * 2.0f};
+                fillRounded(r, 27.0f, sel ? rgba(255, 255, 255, (int)(248 * e)) : rgba(42, 48, 66, (int)(186 * e)));
+                SDL_Color tc = sel ? rgba(16, 18, 28, (int)(255 * e)) : rgba(242, 246, 255, (int)(240 * e));
+                drawText(m.items[i].label, SCREEN_W * 0.5f, r.y + 13.0f, 20, tc, 1, sel, false);
+                y += btnH + btnGap;
+            }
+        } else {
+            const int visible = 8;
+            int count = std::min((int)m.items.size(), visible);
+            int first = std::max(0, m.sel - visible + 1);
+            float h = 100 + m.info.size() * 34.0f + count * 56.0f + 16;
+            SDL_FRect p = {340, (SCREEN_H - h) / 2, 600, h};
+            fillRounded(p, 22, rgba(24, 28, 46, 248));
+            strokeRounded(p, 22, 1.2f, rgba(255, 255, 255, 50));
+            drawText(m.title, SCREEN_W / 2, p.y + 28, 30, WHITE, 1, true);
+            float y = p.y + 90;
+            for (const auto& s : m.info) {
+                drawText(s, p.x + 32, y, 20, rgba(210, 216, 235, 240));
+                y += 34;
+            }
+            for (int i = first; i < first + count; i++) {
+                bool sel = i == m.sel;
+                SDL_FRect r = {p.x + 24, y + 4, p.w - 48, 48};
+                if (sel) glowBorder(r, 24, 0.8f);
+                fillRounded(r, 24, sel ? WHITE : rgba(255, 255, 255, 24));
+                drawText(m.items[i].label, SCREEN_W / 2, r.y + 10, 21, sel ? DARK : WHITE, 1, false, !sel);
+                y += 56;
+            }
         }
     }
     if (app.controllersOpen) {
@@ -5878,6 +6199,9 @@ static void onApplet(AppletHookType hook, void*) {
         }
         gPlayTimeGen++;
         gBatteryNext = 0;
+        gDisplayDirty = true;
+    } else if (hook == AppletHookType_OnOperationMode) {
+        gDisplayDirty = true;
     }
 }
 
@@ -5896,10 +6220,11 @@ static void requestSleep() {
 // libnx does not dispatch system HOME key messages to ordinary hooks.
 static bool pumpEvents() {
     if (!gIsQlaunch) return appletMainLoop();
-    constexpr u32 homePress = 20, powerPress = 22, appExited = 6;
+    constexpr u32 homePress = 20, powerPress = 22, appExited = 6, opModeChanged = 30;
     u32 msg = 0;
     for (int n = 0; n < 12 && R_SUCCEEDED(appletGetMessage(&msg)); ++n) {
         if (msg == 1) gGameInFront = false;  // ChangeIntoForeground
+        if (msg == opModeChanged) gDisplayDirty = true;  // AppletMessage_OperationModeChanged
         if (msg == homePress ||
             (msg == appExited && (!gHasRunningApp || appletApplicationCheckFinished(&gRunningApp))))
             gQlaunchNeedForeground = true;
@@ -5954,6 +6279,95 @@ static void loadingScreen(int count) {
     if (!pumpEvents()) app.running = false;
 }
 
+static void clearRendererAssets() {
+    clearFontCaches();
+    for (auto& t : gGlyphs)
+        if (t.second) SDL_DestroyTexture(t.second);
+    gGlyphs.clear();
+    if (gGlow) { SDL_DestroyTexture(gGlow); gGlow = nullptr; }
+    if (gVignette) { SDL_DestroyTexture(gVignette); gVignette = nullptr; }
+    if (app.albumTex) { SDL_DestroyTexture(app.albumTex); app.albumTex = nullptr; }
+    freeArt();
+    gWalls.clearMemory(app.bgCur, app.bgPrev);
+    gLogos.clearMemory();
+    app.bgCur = app.bgPrev = nullptr;
+    for (auto& g : gItems) dropIcon(g);
+    for (auto& p : gProfiles) {
+        if (p.avatar) { SDL_DestroyTexture(p.avatar); p.avatar = nullptr; }
+    }
+}
+
+static bool applyDisplayModeIfNeeded() {
+    if (!gDisplayDirty) return false;
+    gDisplayDirty = false;
+    bool wasDocked = gDocked;
+    readTvSettings();
+    int tw = 1280, th = 720;
+    desiredOutputSize(tw, th);
+    if (tw >= 1920 && gIsQlaunch && heapAvailable() < 48u * 1024 * 1024) {
+        tw = 1280;
+        th = 720;
+        if (gDocked && (gTvRes == 0 || gTvRes == 1))
+            app.showToast("Memória insuficiente para 1080p nesta sessão");
+    }
+    if (tw == gOutW && th == gOutH) {
+        applyDisplayViewport();
+        if (wasDocked != gDocked && app.menu.open && app.menu.page == SET_DISPLAY)
+            openDisplaySettings(app.menu.sel);
+        return false;
+    }
+    int oldW = gOutW, oldH = gOutH;
+    clearRendererAssets();
+    if (gRen) { SDL_DestroyRenderer(gRen); gRen = nullptr; }
+    if (gWindow) { SDL_DestroyWindow(gWindow); gWindow = nullptr; }
+    gWindow = SDL_CreateWindow("PS5Launcher", 0, 0, tw, th, SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN);
+    if (gWindow) gRen = SDL_CreateRenderer(gWindow, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!gRen) {
+        if (gWindow) { SDL_DestroyWindow(gWindow); gWindow = nullptr; }
+        tw = 1280; th = 720;
+        gWindow = SDL_CreateWindow("PS5Launcher", 0, 0, tw, th, SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN);
+        if (gWindow) gRen = SDL_CreateRenderer(gWindow, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+        if (gWindow && !gRen) gRen = SDL_CreateRenderer(gWindow, -1, SDL_RENDERER_SOFTWARE);
+    }
+    if (!gRen) return false;
+    int rw = tw, rh = th;
+    if (SDL_GetRendererOutputSize(gRen, &rw, &rh) == 0 && rw > 0 && rh > 0) {
+        gOutW = rw;
+        gOutH = rh;
+    } else {
+        gOutW = tw;
+        gOutH = th;
+    }
+    SDL_AtomicSet(&gTargetWallW, gOutW);
+    SDL_AtomicSet(&gTargetWallH, gOutH);
+    SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_BLEND);
+    applyDisplayViewport(true);
+    createGlow();
+    createVignette();
+    loadProfiles();
+    clampActiveProfile();
+    for (auto& g : gItems) {
+        g.coverChecked = false;
+        if (!gIsQlaunch && g.kind < K_FOLDER) loadIcon(g);
+    }
+    if (gAllowHomeArtwork && current()) {
+        gWalls.request(current()->id, false);
+        gLogos.request(current()->id);
+    }
+    if (app.albumPos >= 0 && app.albumPos < (int)app.album.size()) {
+        showAlbum(app.albumPos);
+    }
+    if (app.picker && app.art.empty() && !app.artEmpty && !(app.artOnline && app.artGameId.empty() && !app.artGames.empty())) {
+        app.picker = false;
+        app.artSel = 0;
+    }
+    if (app.menu.open && app.menu.page == SET_DISPLAY)
+        openDisplaySettings(app.menu.sel);
+    if (gOutW != oldW || gOutH != oldH)
+        app.showToast(format("Resolução ativa: %dx%d", gOutW, gOutH));
+    return true;
+}
+
 // ============================================================================
 //  main
 // ============================================================================
@@ -5978,12 +6392,30 @@ int main(int argc, char** argv) {
     bool plOk = false;
     if (ok) {
         SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
+        readTvSettings();
+        desiredOutputSize(gOutW, gOutH);
+        if (gOutW >= 1920 && gIsQlaunch && heapAvailable() < 48u * 1024 * 1024) {
+            gOutW = 1280;
+            gOutH = 720;
+        }
+        SDL_AtomicSet(&gTargetWallW, gOutW);
+        SDL_AtomicSet(&gTargetWallH, gOutH);
         bootLog("SDL window");
-        gWindow = SDL_CreateWindow("PS5Launcher", 0, 0, SCREEN_W, SCREEN_H, SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN);
+        gWindow = SDL_CreateWindow("PS5Launcher", 0, 0, gOutW, gOutH, SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN);
         bootLog("SDL renderer");
         if (gWindow) gRen = SDL_CreateRenderer(gWindow, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
         if (gWindow && !gRen) gRen = SDL_CreateRenderer(gWindow, -1, SDL_RENDERER_SOFTWARE);
         ok = gRen != nullptr;
+        if (ok) {
+            int rw = gOutW, rh = gOutH;
+            if (SDL_GetRendererOutputSize(gRen, &rw, &rh) == 0 && rw > 0 && rh > 0) {
+                gOutW = rw;
+                gOutH = rh;
+            }
+            SDL_AtomicSet(&gTargetWallW, gOutW);
+            SDL_AtomicSet(&gTargetWallH, gOutH);
+            SDL_RenderSetScale(gRen, (float)gOutW / (float)SCREEN_W, (float)gOutH / (float)SCREEN_H);
+        }
     }
     if (ok) {
         // Probe graphics independently of shared fonts, network, profiles and storage scans.
@@ -6024,9 +6456,8 @@ int main(int argc, char** argv) {
         int imgFlags = IMG_Init(IMG_INIT_PNG | IMG_INIT_JPG | IMG_INIT_WEBP);
         gWebpOk = (imgFlags & IMG_INIT_WEBP) != 0;
         srand((unsigned)time(nullptr));
-        PlFontData ext;
-        if (plOk && R_SUCCEEDED(plGetSharedFontByType(&ext, PlSharedFontType_NintendoExt)))
-            gExtFont = TTF_OpenFontRW(SDL_RWFromConstMem(ext.address, (int)ext.size), 1, 22);
+        if (plOk) reloadExtFont();
+        applyDisplayViewport();
         bootLog("Graphics resources");
         createGlow();
         createVignette();
@@ -6139,9 +6570,20 @@ int main(int argc, char** argv) {
                 wasInGame = true;
                 continue;
             }
+            if (!gGameInFront && (gFrame % 30 == 0) &&
+                (appletGetOperationMode() == AppletOperationMode_Console) != gDocked) {
+                gDisplayDirty = true;
+            }
+            if (gDisplayDirty) {
+                applyDisplayModeIfNeeded();
+                if (!gRen) { app.running = false; break; }
+            }
 
+            SDL_RenderSetScale(gRen, 1.0f, 1.0f);
+            SDL_RenderSetViewport(gRen, nullptr);
             SDL_SetRenderDrawColor(gRen, 0, 0, 0, 255);
             SDL_RenderClear(gRen);
+            applyDisplayViewport();
             if (app.locked) renderLock();
             else {
                 if (app.screen == SCR_PROFILES) renderProfiles();
@@ -6189,8 +6631,10 @@ int main(int argc, char** argv) {
         SDL_AtomicSet(&gJob.cancel, 1);
         SDL_WaitThread(gJob.thread, nullptr);
     }
-    for (auto& r : gJob.results)
+    for (auto& r : gJob.results) {
         if (r.surf) SDL_FreeSurface(r.surf);
+        if (r.tex) SDL_DestroyTexture(r.tex);
+    }
     freeArt();
     showAlbum(-1);
     gLogos.shutdown();
@@ -6202,7 +6646,8 @@ int main(int argc, char** argv) {
     }
     for (auto& p : gProfiles)
         if (p.avatar) SDL_DestroyTexture(p.avatar);
-    for (auto& t : gTextCache) SDL_DestroyTexture(t.second.tex);
+    for (auto& t : gTextCache)
+        if (t.second.tex) SDL_DestroyTexture(t.second.tex);
     for (auto& t : gGlyphs)
         if (t.second) SDL_DestroyTexture(t.second);
     for (auto& f : gFonts)
