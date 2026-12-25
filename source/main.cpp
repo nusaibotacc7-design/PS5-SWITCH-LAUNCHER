@@ -1920,359 +1920,6 @@ static std::string clockText() {
 }
 
 // ============================================================================
-//  QR Code puro C++17 (ISO/IEC 18004 Model 2, versoes 1-6, Byte Mode, EC-L)
-// ============================================================================
-struct QrCode {
-    int size = 0;
-    std::vector<uint8_t> mod;
-
-    bool at(int x, int y) const {
-        return x >= 0 && y >= 0 && x < size && y < size && mod[y * size + x] != 0;
-    }
-
-    static uint8_t gfMul(uint8_t a, uint8_t b) {
-        uint8_t r = 0;
-        for (int i = 0; i < 8; i++) {
-            if (b & 1) r ^= a;
-            bool hi = (a & 0x80) != 0;
-            a = (uint8_t)(a << 1);
-            if (hi) a ^= 0x1D;
-            b >>= 1;
-        }
-        return r;
-    }
-
-    static std::vector<uint8_t> rsEncode(const std::vector<uint8_t>& data, int ecLen) {
-        std::vector<uint8_t> gen(ecLen + 1, 0);
-        gen[0] = 1;
-        uint8_t root = 1;
-        for (int i = 0; i < ecLen; i++) {
-            for (int j = i + 1; j > 0; j--) gen[j] = (uint8_t)(gen[j] ^ gfMul(gen[j - 1], root));
-            root = gfMul(root, 2);
-        }
-        std::vector<uint8_t> rem(ecLen, 0);
-        for (uint8_t b : data) {
-            uint8_t f = (uint8_t)(b ^ rem[0]);
-            for (int j = 0; j < ecLen - 1; j++) rem[j] = (uint8_t)(rem[j + 1] ^ gfMul(gen[j + 1], f));
-            rem[ecLen - 1] = gfMul(gen[ecLen], f);
-        }
-        return rem;
-    }
-
-    static bool encode(const std::string& text, QrCode& out) {
-        struct VerInfo { int dataBytes, ecBytes, blocks, align; };
-        // EC Level L, versoes 1..6 (capacidade ate 134 bytes em Byte Mode)
-        static const VerInfo tbl[6] = {
-            {19, 7, 1, 0}, {34, 10, 1, 18}, {55, 15, 1, 22},
-            {80, 20, 1, 26}, {108, 26, 1, 30}, {136, 18, 2, 34}
-        };
-        int ver = 0;
-        for (int v = 1; v <= 6; v++) {
-            if ((int)text.size() + 2 <= tbl[v - 1].dataBytes) { ver = v; break; }
-        }
-        if (ver == 0) return false;
-        const VerInfo& vi = tbl[ver - 1];
-        const int sz = 17 + ver * 4;
-
-        // bitstream: mode 0100 (byte) + len (8 bits) + data + terminator + pad
-        std::vector<uint8_t> bits;
-        auto pushBits = [&](uint32_t v, int n) {
-            for (int i = n - 1; i >= 0; i--) bits.push_back((uint8_t)((v >> i) & 1));
-        };
-        pushBits(0x4, 4);
-        pushBits((uint32_t)text.size(), 8);
-        for (unsigned char ch : text) pushBits(ch, 8);
-        int capBits = vi.dataBytes * 8;
-        for (int i = 0; i < 4 && (int)bits.size() < capBits; i++) bits.push_back(0);
-        while (bits.size() % 8 != 0) bits.push_back(0);
-        std::vector<uint8_t> data;
-        for (size_t i = 0; i < bits.size(); i += 8) {
-            uint8_t b = 0;
-            for (int j = 0; j < 8; j++) b = (uint8_t)((b << 1) | bits[i + j]);
-            data.push_back(b);
-        }
-        const uint8_t pads[2] = {0xEC, 0x11};
-        for (int p = 0; (int)data.size() < vi.dataBytes; p++) data.push_back(pads[p & 1]);
-
-        int blkData = vi.dataBytes / vi.blocks;
-        std::vector<std::vector<uint8_t>> dBlocks(vi.blocks), eBlocks(vi.blocks);
-        for (int b = 0; b < vi.blocks; b++) {
-            dBlocks[b].assign(data.begin() + b * blkData, data.begin() + (b + 1) * blkData);
-            eBlocks[b] = rsEncode(dBlocks[b], vi.ecBytes);
-        }
-        std::vector<uint8_t> cw;
-        for (int i = 0; i < blkData; i++)
-            for (int b = 0; b < vi.blocks; b++) cw.push_back(dBlocks[b][i]);
-        for (int i = 0; i < vi.ecBytes; i++)
-            for (int b = 0; b < vi.blocks; b++) cw.push_back(eBlocks[b][i]);
-
-        std::vector<uint8_t> base(sz * sz, 0), isFunc(sz * sz, 0);
-        auto setMod = [&](int x, int y, bool dark, bool fn) {
-            if (x < 0 || y < 0 || x >= sz || y >= sz) return;
-            base[y * sz + x] = dark ? 1 : 0;
-            if (fn) isFunc[y * sz + x] = 1;
-        };
-        auto drawFinder = [&](int fx, int fy) {
-            for (int dy = -1; dy <= 7; dy++) {
-                for (int dx = -1; dx <= 7; dx++) {
-                    int x = fx + dx, y = fy + dy;
-                    if (x < 0 || y < 0 || x >= sz || y >= sz) continue;
-                    bool dark = (dx >= 0 && dx <= 6 && dy >= 0 && dy <= 6) &&
-                                (dx == 0 || dx == 6 || dy == 0 || dy == 6 ||
-                                 (dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4));
-                    setMod(x, y, dark, true);
-                }
-            }
-        };
-        drawFinder(0, 0);
-        drawFinder(sz - 7, 0);
-        drawFinder(0, sz - 7);
-        if (vi.align > 0) {
-            int ac = vi.align;
-            for (int dy = -2; dy <= 2; dy++) {
-                for (int dx = -2; dx <= 2; dx++) {
-                    int d = std::max(std::abs(dx), std::abs(dy));
-                    setMod(ac + dx, ac + dy, d != 1, true);
-                }
-            }
-        }
-        for (int i = 8; i < sz - 8; i++) {
-            setMod(i, 6, (i % 2) == 0, true);
-            setMod(6, i, (i % 2) == 0, true);
-        }
-        setMod(8, sz - 8, true, true);
-        // reserva areas de format info
-        for (int i = 0; i <= 8; i++) {
-            isFunc[8 * sz + i] = 1;
-            isFunc[i * sz + 8] = 1;
-        }
-        for (int i = 0; i < 8; i++) {
-            isFunc[8 * sz + (sz - 1 - i)] = 1;
-            isFunc[(sz - 1 - i) * sz + 8] = 1;
-        }
-
-        // posiciona bits em zigue-zague
-        size_t bitIdx = 0;
-        const size_t totalBits = cw.size() * 8;
-        bool up = true;
-        for (int rx = sz - 1; rx >= 1; rx -= 2) {
-            if (rx == 6) rx--;
-            for (int step = 0; step < sz; step++) {
-                int y = up ? (sz - 1 - step) : step;
-                for (int dx = 0; dx < 2; dx++) {
-                    int x = rx - dx;
-                    if (isFunc[y * sz + x]) continue;
-                    bool dark = false;
-                    if (bitIdx < totalBits) {
-                        dark = ((cw[bitIdx >> 3] >> (7 - (bitIdx & 7))) & 1) != 0;
-                        bitIdx++;
-                    }
-                    base[y * sz + x] = dark ? 1 : 0;
-                }
-            }
-            up = !up;
-        }
-
-        auto writeFmt = [&](std::vector<uint8_t>& grid, int mask) {
-            uint32_t fmt = (uint32_t)((1 << 3) | mask); // EC level L = 01
-            uint32_t rem = fmt << 10;
-            for (int i = 14; i >= 10; i--)
-                if ((rem >> i) & 1) rem ^= (0x537U << (i - 10));
-            uint32_t bits15 = ((fmt << 10) | rem) ^ 0x5412U;
-            for (int i = 0; i <= 5; i++) grid[8 * sz + i] = (uint8_t)((bits15 >> i) & 1);
-            grid[8 * sz + 7] = (uint8_t)((bits15 >> 6) & 1);
-            grid[8 * sz + 8] = (uint8_t)((bits15 >> 7) & 1);
-            grid[7 * sz + 8] = (uint8_t)((bits15 >> 8) & 1);
-            for (int i = 9; i < 15; i++) grid[(14 - i) * sz + 8] = (uint8_t)((bits15 >> i) & 1);
-            for (int i = 0; i < 8; i++) grid[8 * sz + (sz - 1 - i)] = (uint8_t)((bits15 >> i) & 1);
-            for (int i = 8; i < 15; i++) grid[(sz - 15 + i) * sz + 8] = (uint8_t)((bits15 >> i) & 1);
-        };
-
-        auto penalty = [&](const std::vector<uint8_t>& g) -> int {
-            int score = 0;
-            for (int y = 0; y < sz; y++) {
-                int run = 1;
-                for (int x = 1; x < sz; x++) {
-                    if (g[y * sz + x] == g[y * sz + x - 1]) run++;
-                    else { if (run >= 5) score += 3 + (run - 5); run = 1; }
-                }
-                if (run >= 5) score += 3 + (run - 5);
-            }
-            for (int x = 0; x < sz; x++) {
-                int run = 1;
-                for (int y = 1; y < sz; y++) {
-                    if (g[y * sz + x] == g[(y - 1) * sz + x]) run++;
-                    else { if (run >= 5) score += 3 + (run - 5); run = 1; }
-                }
-                if (run >= 5) score += 3 + (run - 5);
-            }
-            for (int y = 0; y < sz - 1; y++)
-                for (int x = 0; x < sz - 1; x++) {
-                    uint8_t c = g[y * sz + x];
-                    if (c == g[y * sz + x + 1] && c == g[(y + 1) * sz + x] && c == g[(y + 1) * sz + x + 1])
-                        score += 3;
-                }
-            return score;
-        };
-
-        int bestMask = 0, bestScore = 1 << 30;
-        std::vector<uint8_t> bestGrid;
-        for (int m = 0; m < 8; m++) {
-            std::vector<uint8_t> g = base;
-            for (int y = 0; y < sz; y++) {
-                for (int x = 0; x < sz; x++) {
-                    if (isFunc[y * sz + x]) continue;
-                    bool inv = false;
-                    switch (m) {
-                        case 0: inv = ((y + x) % 2) == 0; break;
-                        case 1: inv = (y % 2) == 0; break;
-                        case 2: inv = (x % 3) == 0; break;
-                        case 3: inv = ((y + x) % 3) == 0; break;
-                        case 4: inv = (((y / 2) + (x / 3)) % 2) == 0; break;
-                        case 5: inv = ((y * x) % 2 + (y * x) % 3) == 0; break;
-                        case 6: inv = ((((y * x) % 2) + ((y * x) % 3)) % 2) == 0; break;
-                        default: inv = ((((y + x) % 2) + ((y * x) % 3)) % 2) == 0; break;
-                    }
-                    if (inv) g[y * sz + x] ^= 1;
-                }
-            }
-            writeFmt(g, m);
-            int sc = penalty(g);
-            if (sc < bestScore) { bestScore = sc; bestMask = m; bestGrid.swap(g); }
-        }
-        (void)bestMask;
-        out.size = sz;
-        out.mod.swap(bestGrid);
-        return true;
-    }
-};
-
-static void drawQr(const QrCode& qr, float x, float y, float boxSize) {
-    fillRounded({x, y, boxSize, boxSize}, 12, WHITE);
-    if (qr.size <= 0) return;
-    const int quiet = 4;  // margem padrao ISO para leitura rapida no celular
-    int total = qr.size + quiet * 2;
-    float cell = boxSize / (float)total;
-    SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_NONE);
-    SDL_SetRenderDrawColor(gRen, 14, 16, 24, 255);
-    for (int my = 0; my < qr.size; my++) {
-        for (int mx = 0; mx < qr.size; mx++) {
-            if (!qr.at(mx, my)) continue;
-            SDL_FRect rc = {
-                x + (mx + quiet) * cell,
-                y + (my + quiet) * cell,
-                std::ceil(cell),
-                std::ceil(cell)
-            };
-            SDL_RenderFillRectF(gRen, &rc);
-        }
-    }
-    SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_BLEND);
-}
-
-static void iconDiscord(float x, float y, SDL_Color c) {
-    fillRounded({x - 13, y - 9, 26, 17}, 6, c);
-    SDL_Color hole = rgba(18, 20, 32, c.a);
-    fillCircle(x - 5.2f, y - 0.5f, 2.7f, hole);
-    fillCircle(x + 5.2f, y - 0.5f, 2.7f, hole);
-    line(x - 8.5f, y - 8.5f, x - 4.5f, y - 10.5f, 2.2f, c);
-    line(x + 8.5f, y - 8.5f, x + 4.5f, y - 10.5f, 2.2f, c);
-}
-
-static void iconSpeaker(float x, float y, SDL_Color c, bool muted = false) {
-    fillRounded({x - 10, y - 4, 6, 8}, 1.2f, c);
-    SDL_Vertex v[3] = {{{x - 5, y - 4}, c, {0, 0}}, {{x + 2, y - 9}, c, {0, 0}}, {{x + 2, y + 9}, c, {0, 0}}};
-    SDL_RenderGeometry(gRen, nullptr, v, 3, nullptr, 0);
-    if (muted) {
-        line(x + 5, y - 4, x + 11, y + 4, 2.0f, c);
-        line(x + 11, y - 4, x + 5, y + 4, 2.0f, c);
-    } else {
-        line(x + 6, y - 4, x + 6, y + 4, 2.0f, c);
-        line(x + 10, y - 6.5f, x + 10, y + 6.5f, 2.0f, c);
-    }
-}
-
-static void iconMusicNote(float x, float y, SDL_Color c) {
-    fillCircle(x - 4, y + 6, 3.8f, c);
-    line(x - 0.5f, y + 5, x - 0.5f, y - 8, 2.2f, c);
-    line(x - 0.5f, y - 8, x + 8, y - 5, 3.0f, c);
-}
-
-static void iconCube(float x, float y, SDL_Color c) {
-    float r = 10.0f;
-    line(x, y - r, x + r * 0.88f, y - r * 0.48f, 2.0f, c);
-    line(x + r * 0.88f, y - r * 0.48f, x + r * 0.88f, y + r * 0.48f, 2.0f, c);
-    line(x + r * 0.88f, y + r * 0.48f, x, y + r, 2.0f, c);
-    line(x, y + r, x - r * 0.88f, y + r * 0.48f, 2.0f, c);
-    line(x - r * 0.88f, y + r * 0.48f, x - r * 0.88f, y - r * 0.48f, 2.0f, c);
-    line(x - r * 0.88f, y - r * 0.48f, x, y - r, 2.0f, c);
-    line(x, y, x, y + r, 2.0f, c);
-    line(x, y, x + r * 0.88f, y - r * 0.48f, 2.0f, c);
-    line(x, y, x - r * 0.88f, y - r * 0.48f, 2.0f, c);
-}
-
-static void iconStorage(float x, float y, SDL_Color c) {
-    fillRounded({x - 10, y - 8, 20, 6.5f}, 3.0f, c);
-    fillRounded({x - 10, y - 0.5f, 20, 8.5f}, 2.5f, withAlpha(c, 0.72f));
-}
-
-static void iconUserBadge(float x, float y, SDL_Color c) {
-    fillRounded({x - 10, y - 10, 20, 20}, 4.0f, c);
-    SDL_Color d = rgba(18, 20, 32, c.a);
-    fillCircle(x - 3.8f, y - 2.2f, 1.9f, d);
-    fillCircle(x + 3.8f, y - 2.2f, 1.9f, d);
-    line(x - 4.0f, y + 4.0f, x + 4.0f, y + 4.0f, 2.0f, d);
-}
-
-static void iconSun(float x, float y, SDL_Color c) {
-    fillCircle(x, y, 5.2f, c);
-    for (int i = 0; i < 8; i++) {
-        float a = i * PI_F / 4;
-        line(x + std::cos(a) * 8.0f, y + std::sin(a) * 8.0f, x + std::cos(a) * 11.0f, y + std::sin(a) * 11.0f, 2.0f, c);
-    }
-}
-
-static void iconWifi(float x, float y, SDL_Color c) {
-    for (int k = 0; k < 4; k++)
-        fillRounded({x - 10 + k * 6.0f, y + 5 - k * 4.5f, 3.8f, 4 + k * 4.5f}, 1.0f, c);
-}
-
-static void iconKey(float x, float y, SDL_Color c) {
-    strokeCircle(x - 5, y, 5.5f, 2.1f, c);
-    line(x + 0.5f, y, x + 11, y, 2.1f, c);
-    line(x + 7, y, x + 7, y + 4.5f, 2.1f, c);
-    line(x + 10.5f, y, x + 10.5f, y + 3.5f, 2.1f, c);
-}
-
-static void iconBook(float x, float y, SDL_Color c) {
-    strokeRounded({x - 11, y - 8, 11, 16}, 2.0f, 2.0f, c);
-    strokeRounded({x, y - 8, 11, 16}, 2.0f, 2.0f, c);
-}
-
-static void iconSmallPad(float x, float y, SDL_Color c) {
-    fillRounded({x - 12, y - 6, 24, 12}, 5.0f, c);
-    SDL_Color d = rgba(18, 20, 32, c.a);
-    fillCircle(x - 6, y, 2.0f, d);
-    fillCircle(x + 6, y, 2.0f, d);
-}
-
-static void iconBluetooth(float x, float y, SDL_Color c) {
-    line(x, y - 10, x, y + 10, 2.0f, c);
-    line(x, y - 10, x + 7, y - 4, 2.0f, c);
-    line(x + 7, y - 4, x - 6, y + 5, 2.0f, c);
-    line(x, y + 10, x + 7, y + 4, 2.0f, c);
-    line(x + 7, y + 4, x - 6, y - 5, 2.0f, c);
-}
-
-static void iconTrash(float x, float y, SDL_Color c) {
-    line(x - 8, y - 6, x + 8, y - 6, 2.0f, c);
-    line(x - 3, y - 9, x + 3, y - 9, 2.0f, c);
-    strokeRounded({x - 6.5f, y - 5, 13, 14}, 2.0f, 1.9f, c);
-    line(x - 2, y - 2, x - 2, y + 6, 1.5f, c);
-    line(x + 2, y - 2, x + 2, y + 6, 1.5f, c);
-}
-
-// ============================================================================
 //  SteamGridDB: rede e JSON
 // ============================================================================
 struct JVal {
@@ -2444,7 +2091,7 @@ struct Job {
             gameId = games[0].first;
         }
         std::string url = api + (logo ? "/logos/game/" + gameId + "?mimes=image/png"
-                                 : hero ? "/heroes/game/" + gameId + "?mimes=image/png,image/jpeg"
+                                 : hero ? "/heroes/game/" + gameId + "?dimensions=1920x620&mimes=image/png,image/jpeg"
                                         : "/grids/game/" + gameId + "?dimensions=512x512,1024x1024&mimes=image/png,image/jpeg");
         url += "&types=static&nsfw=false&humor=false&limit=15&page=" + std::to_string(page);
         code = httpGet(url, key, body, &cancel);
@@ -2474,6 +2121,7 @@ struct Job {
         std::string img;
         if (source.compare(0, 4, "http") == 0) {
             if (httpGet(source, "", img, &cancel) != 200) { error = "Falha no download"; return; }
+            if (img.empty()) { error = "Download vazio"; return; }
         } else {
             FILE* f = fopen(source.c_str(), "rb");
             if (!f) { error = "Não foi possível abrir a imagem"; return; }
@@ -2521,1450 +2169,18 @@ struct Job {
         games.clear();
         noImage = false;
         thread = SDL_CreateThreadWithStackSize(run, "arte", 512 * 1024, this);
+        if (!thread) { error = "Sem memória para processar a imagem"; SDL_AtomicSet(&done, 1); }
     }
     bool busy() const { return thread != nullptr; }
     bool finished() {
-        if (!thread || !SDL_AtomicGet(&done)) return false;
-        SDL_WaitThread(thread, nullptr);
+        if (!SDL_AtomicGet(&done) || (!thread && error.empty())) return false;
+        if (thread) SDL_WaitThread(thread, nullptr);
+        else SDL_AtomicSet(&done, 0);
         thread = nullptr;
         return true;
     }
 };
 static Job gJob;
-
-// ============================================================================
-//  Criptografia pura C++17: SHA-256, Base64/Base64URL, RSA-2048 OAEP-SHA256
-//  (Zero dependencias externas — compila direto no Makefile atual!)
-// ============================================================================
-static std::string b64Encode(const uint8_t* data, size_t len, bool urlSafe = false, bool pad = true) {
-    static const char stdT[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    static const char urlT[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    const char* tbl = urlSafe ? urlT : stdT;
-    std::string out;
-    out.reserve((len + 2) / 3 * 4);
-    for (size_t i = 0; i < len; i += 3) {
-        uint32_t v = (uint32_t)data[i] << 16;
-        if (i + 1 < len) v |= (uint32_t)data[i + 1] << 8;
-        if (i + 2 < len) v |= (uint32_t)data[i + 2];
-        out.push_back(tbl[(v >> 18) & 63]);
-        out.push_back(tbl[(v >> 12) & 63]);
-        if (i + 1 < len) out.push_back(tbl[(v >> 6) & 63]);
-        else if (pad) out.push_back('=');
-        if (i + 2 < len) out.push_back(tbl[v & 63]);
-        else if (pad) out.push_back('=');
-    }
-    return out;
-}
-
-static std::vector<uint8_t> b64Decode(const std::string& in) {
-    auto val = [](unsigned char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '+' || c == '-') return 62;
-        if (c == '/' || c == '_') return 63;
-        return -1;
-    };
-    std::vector<uint8_t> out;
-    out.reserve(in.size() * 3 / 4);
-    uint32_t buf = 0;
-    int bits = 0;
-    for (unsigned char c : in) {
-        int d = val(c);
-        if (d < 0) { if (c == '=') break; continue; }
-        buf = (buf << 6) | (uint32_t)d;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out.push_back((uint8_t)((buf >> bits) & 0xFF));
-        }
-    }
-    return out;
-}
-
-static void sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
-    static const uint32_t K[64] = {
-        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
-    };
-    auto ror = [](uint32_t x, int n) -> uint32_t { return (x >> n) | (x << (32 - n)); };
-    uint32_t h[8] = {
-        0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
-        0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
-    };
-    size_t padLen = ((len + 9 + 63) / 64) * 64;
-    std::vector<uint8_t> msg(padLen, 0);
-    if (len) std::memcpy(msg.data(), data, len);
-    msg[len] = 0x80;
-    uint64_t bitLen = (uint64_t)len * 8;
-    for (int i = 0; i < 8; i++) msg[padLen - 1 - i] = (uint8_t)(bitLen >> (i * 8));
-
-    for (size_t off = 0; off < padLen; off += 64) {
-        uint32_t w[64];
-        for (int i = 0; i < 16; i++)
-            w[i] = ((uint32_t)msg[off + i * 4] << 24) | ((uint32_t)msg[off + i * 4 + 1] << 16) |
-                   ((uint32_t)msg[off + i * 4 + 2] << 8) | msg[off + i * 4 + 3];
-        for (int i = 16; i < 64; i++) {
-            uint32_t s0 = ror(w[i - 15], 7) ^ ror(w[i - 15], 18) ^ (w[i - 15] >> 3);
-            uint32_t s1 = ror(w[i - 2], 17) ^ ror(w[i - 2], 19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-        }
-        uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
-        for (int i = 0; i < 64; i++) {
-            uint32_t S1 = ror(e, 6) ^ ror(e, 11) ^ ror(e, 25);
-            uint32_t ch = (e & f) ^ ((~e) & g);
-            uint32_t t1 = hh + S1 + ch + K[i] + w[i];
-            uint32_t S0 = ror(a, 2) ^ ror(a, 13) ^ ror(a, 22);
-            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-            uint32_t t2 = S0 + maj;
-            hh=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
-        }
-        h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
-    }
-    for (int i = 0; i < 8; i++) {
-        out[i * 4] = (uint8_t)(h[i] >> 24);
-        out[i * 4 + 1] = (uint8_t)(h[i] >> 16);
-        out[i * 4 + 2] = (uint8_t)(h[i] >> 8);
-        out[i * 4 + 3] = (uint8_t)h[i];
-    }
-}
-
-static void mgf1Sha256(const uint8_t* seed, size_t seedLen, uint8_t* mask, size_t maskLen) {
-    std::vector<uint8_t> buf(seedLen + 4);
-    if (seedLen) std::memcpy(buf.data(), seed, seedLen);
-    uint8_t digest[32];
-    size_t pos = 0;
-    for (uint32_t ctr = 0; pos < maskLen; ctr++) {
-        buf[seedLen] = (uint8_t)(ctr >> 24);
-        buf[seedLen + 1] = (uint8_t)(ctr >> 16);
-        buf[seedLen + 2] = (uint8_t)(ctr >> 8);
-        buf[seedLen + 3] = (uint8_t)ctr;
-        sha256(buf.data(), buf.size(), digest);
-        size_t take = std::min((size_t)32, maskLen - pos);
-        std::memcpy(mask + pos, digest, take);
-        pos += take;
-    }
-}
-
-struct BigU {
-    std::vector<uint64_t> d; // little-endian
-    BigU() {}
-    explicit BigU(uint64_t v) { if (v) d.push_back(v); }
-    void trim() { while (!d.empty() && d.back() == 0) d.pop_back(); }
-    bool isZero() const { return d.empty(); }
-    bool isOdd() const { return !d.empty() && (d[0] & 1); }
-    size_t bitLen() const {
-        if (d.empty()) return 0;
-        return (d.size() - 1) * 64 + (64 - (size_t)__builtin_clzll(d.back()));
-    }
-    bool getBit(size_t i) const {
-        size_t w = i >> 6;
-        return w < d.size() && ((d[w] >> (i & 63)) & 1);
-    }
-    static int cmp(const BigU& a, const BigU& b) {
-        if (a.d.size() != b.d.size()) return a.d.size() < b.d.size() ? -1 : 1;
-        for (size_t i = a.d.size(); i-- > 0;)
-            if (a.d[i] != b.d[i]) return a.d[i] < b.d[i] ? -1 : 1;
-        return 0;
-    }
-    static BigU add(const BigU& a, const BigU& b) {
-        BigU r;
-        size_t n = std::max(a.d.size(), b.d.size());
-        r.d.resize(n + 1, 0);
-        __uint128_t carry = 0;
-        for (size_t i = 0; i < n; i++) {
-            __uint128_t s = carry + (i < a.d.size() ? a.d[i] : 0) + (i < b.d.size() ? b.d[i] : 0);
-            r.d[i] = (uint64_t)s;
-            carry = s >> 64;
-        }
-        r.d[n] = (uint64_t)carry;
-        r.trim();
-        return r;
-    }
-    static BigU sub(const BigU& a, const BigU& b) {
-        BigU r;
-        r.d.resize(a.d.size(), 0);
-        __int128_t borrow = 0;
-        for (size_t i = 0; i < a.d.size(); i++) {
-            __int128_t v = (__int128_t)a.d[i] - (i < b.d.size() ? (__int128_t)b.d[i] : 0) - borrow;
-            if (v < 0) { v += ((__int128_t)1 << 64); borrow = 1; } else borrow = 0;
-            r.d[i] = (uint64_t)v;
-        }
-        r.trim();
-        return r;
-    }
-    static BigU mul(const BigU& a, const BigU& b) {
-        if (a.isZero() || b.isZero()) return BigU();
-        BigU r;
-        r.d.assign(a.d.size() + b.d.size(), 0);
-        for (size_t i = 0; i < a.d.size(); i++) {
-            __uint128_t carry = 0;
-            for (size_t j = 0; j < b.d.size(); j++) {
-                __uint128_t cur = (__uint128_t)a.d[i] * b.d[j] + r.d[i + j] + carry;
-                r.d[i + j] = (uint64_t)cur;
-                carry = cur >> 64;
-            }
-            r.d[i + b.d.size()] += (uint64_t)carry;
-        }
-        r.trim();
-        return r;
-    }
-    static uint64_t modSmall(const BigU& a, uint64_t m) {
-        __uint128_t r = 0;
-        for (size_t i = a.d.size(); i-- > 0;) r = ((r << 64) | a.d[i]) % m;
-        return (uint64_t)r;
-    }
-    static BigU mod(const BigU& a, const BigU& m) {
-        if (cmp(a, m) < 0) return a;
-        BigU r;
-        size_t mb = a.bitLen();
-        for (size_t i = mb; i-- > 0;) {
-            uint64_t carry = (uint64_t)a.getBit(i);
-            for (size_t k = 0; k < r.d.size(); k++) {
-                uint64_t nc = r.d[k] >> 63;
-                r.d[k] = (r.d[k] << 1) | carry;
-                carry = nc;
-            }
-            if (carry) r.d.push_back(carry);
-            r.trim();
-            if (cmp(r, m) >= 0) r = sub(r, m);
-        }
-        return r;
-    }
-    static BigU divmod(const BigU& a, const BigU& m, BigU& rem) {
-        BigU q;
-        rem = BigU();
-        if (cmp(a, m) < 0) { rem = a; return q; }
-        q.d.assign(a.d.size(), 0);
-        size_t mb = a.bitLen();
-        for (size_t i = mb; i-- > 0;) {
-            uint64_t carry = (uint64_t)a.getBit(i);
-            for (size_t k = 0; k < rem.d.size(); k++) {
-                uint64_t nc = rem.d[k] >> 63;
-                rem.d[k] = (rem.d[k] << 1) | carry;
-                carry = nc;
-            }
-            if (carry) rem.d.push_back(carry);
-            rem.trim();
-            if (cmp(rem, m) >= 0) {
-                rem = sub(rem, m);
-                q.d[i >> 6] |= (1ULL << (i & 63));
-            }
-        }
-        q.trim();
-        return q;
-    }
-    static uint64_t inv64(uint64_t n) {
-        uint64_t inv = 1;
-        for (int i = 0; i < 6; i++) inv *= 2 - n * inv;
-        return 0 - inv;
-    }
-    static BigU modInv(const BigU& a, const BigU& m) {
-        BigU r0 = m, r1 = mod(a, m);
-        BigU s0(0), s1(1);
-        bool neg0 = false, neg1 = false;
-        while (!r1.isZero()) {
-            BigU rem;
-            BigU q = divmod(r0, r1, rem);
-            r0 = r1; r1 = rem;
-            BigU qs = mul(q, s1);
-            BigU s2; bool neg2 = false;
-            if (neg0 == neg1) {
-                if (cmp(s0, qs) >= 0) { s2 = sub(s0, qs); neg2 = neg0; }
-                else { s2 = sub(qs, s0); neg2 = !neg0; }
-            } else {
-                s2 = add(s0, qs);
-                neg2 = neg0;
-            }
-            s0 = s1; neg0 = neg1;
-            s1 = s2; neg1 = neg2;
-        }
-        if (neg0 && !s0.isZero()) return sub(m, mod(s0, m));
-        return mod(s0, m);
-    }
-    static BigU fromBytesBE(const uint8_t* p, size_t len) {
-        BigU r;
-        size_t nw = (len + 7) / 8;
-        r.d.assign(nw, 0);
-        for (size_t i = 0; i < len; i++) {
-            size_t bi = len - 1 - i;
-            r.d[bi >> 3] |= ((uint64_t)p[i]) << ((bi & 7) * 8);
-        }
-        r.trim();
-        return r;
-    }
-    std::vector<uint8_t> toBytesBE(size_t fixedLen = 0) const {
-        size_t bl = bitLen();
-        size_t need = (bl + 7) / 8;
-        size_t len = fixedLen > 0 ? fixedLen : std::max((size_t)1, need);
-        std::vector<uint8_t> out(len, 0);
-        for (size_t i = 0; i < len && i < d.size() * 8; i++)
-            out[len - 1 - i] = (uint8_t)(d[i >> 3] >> ((i & 7) * 8));
-        return out;
-    }
-};
-
-struct Mont {
-    std::vector<uint64_t> n;
-    BigU mMod, r2;
-    size_t k = 0;
-    uint64_t n0 = 0;
-    void init(const BigU& mod) {
-        mMod = mod;
-        n = mod.d;
-        k = n.size();
-        n0 = BigU::inv64(n[0]);
-        BigU r;
-        r.d.assign(2 * k + 1, 0);
-        r.d[2 * k] = 1;
-        r2 = BigU::mod(r, mod);
-        r2.d.resize(k, 0);
-    }
-    std::vector<uint64_t> mul(const std::vector<uint64_t>& a, const std::vector<uint64_t>& b) const {
-        std::vector<uint64_t> t(k + 2, 0);
-        for (size_t i = 0; i < k; i++) {
-            __uint128_t c = 0;
-            for (size_t j = 0; j < k; j++) {
-                __uint128_t s = (__uint128_t)t[j] + (__uint128_t)a[i] * b[j] + c;
-                t[j] = (uint64_t)s;
-                c = s >> 64;
-            }
-            __uint128_t s = (__uint128_t)t[k] + c;
-            t[k] = (uint64_t)s;
-            t[k + 1] = (uint64_t)(s >> 64);
-            uint64_t m = t[0] * n0;
-            c = ((__uint128_t)t[0] + (__uint128_t)m * n[0]) >> 64;
-            for (size_t j = 1; j < k; j++) {
-                __uint128_t s2 = (__uint128_t)t[j] + (__uint128_t)m * n[j] + c;
-                t[j - 1] = (uint64_t)s2;
-                c = s2 >> 64;
-            }
-            __uint128_t s2 = (__uint128_t)t[k] + c;
-            t[k - 1] = (uint64_t)s2;
-            t[k] = (uint64_t)((__uint128_t)t[k + 1] + (s2 >> 64));
-            t[k + 1] = 0;
-        }
-        bool ge = t[k] != 0;
-        if (!ge) {
-            for (size_t i = k; i-- > 0;) {
-                if (t[i] != n[i]) { ge = t[i] > n[i]; break; }
-                if (i == 0) ge = true;
-            }
-        }
-        if (ge) {
-            __int128_t borrow = 0;
-            for (size_t i = 0; i < k; i++) {
-                __int128_t v = (__int128_t)t[i] - (__int128_t)n[i] - borrow;
-                if (v < 0) { v += ((__int128_t)1 << 64); borrow = 1; } else borrow = 0;
-                t[i] = (uint64_t)v;
-            }
-        }
-        t.resize(k);
-        return t;
-    }
-    std::vector<uint64_t> toMont(const BigU& x) const {
-        BigU b = BigU::mod(x, mMod);
-        b.d.resize(k, 0);
-        return mul(b.d, r2.d);
-    }
-    BigU pow(const BigU& base, const BigU& exp) const {
-        BigU b0 = BigU::mod(base, mMod);
-        b0.d.resize(k, 0);
-        std::vector<uint64_t> one(k, 0); one[0] = 1;
-        std::vector<uint64_t> bm = mul(b0.d, r2.d);
-        std::vector<uint64_t> res = mul(one, r2.d);
-        size_t bl = exp.bitLen();
-        for (size_t i = bl; i-- > 0;) {
-            res = mul(res, res);
-            if (exp.getBit(i)) res = mul(res, bm);
-        }
-        res = mul(res, one);
-        BigU out; out.d = res; out.trim();
-        return out;
-    }
-};
-
-struct Rsa2048 {
-    BigU n, e, p, q, dp, dq, qinv;
-    Mont montP, montQ;
-    std::string spkiB64;
-
-    static bool isProbablePrime(const BigU& n) {
-        if (!n.isOdd()) return false;
-        BigU one(1), n1 = BigU::sub(n, one), d = n1;
-        int s = 0;
-        while (!d.isOdd()) {
-            uint64_t c = 0;
-            for (size_t i = d.d.size(); i-- > 0;) {
-                uint64_t nc = d.d[i] & 1;
-                d.d[i] = (d.d[i] >> 1) | (c << 63);
-                c = nc;
-            }
-            d.trim();
-            s++;
-        }
-        Mont mont;
-        mont.init(n);
-        std::vector<uint64_t> oneM = mont.toMont(one), n1M = mont.toMont(n1);
-        static const uint64_t bases[8] = {2, 3, 5, 7, 11, 13, 17, 19};
-        for (uint64_t a : bases) {
-            std::vector<uint64_t> am = mont.toMont(BigU(a));
-            std::vector<uint64_t> x = oneM;
-            size_t bl = d.bitLen();
-            for (size_t i = bl; i-- > 0;) {
-                x = mont.mul(x, x);
-                if (d.getBit(i)) x = mont.mul(x, am);
-            }
-            if (x == oneM || x == n1M) continue;
-            bool comp = true;
-            for (int r = 1; r < s; r++) {
-                x = mont.mul(x, x);
-                if (x == n1M) { comp = false; break; }
-            }
-            if (comp) return false;
-        }
-        return true;
-    }
-
-    static BigU genPrime1024() {
-        static const uint16_t sp[] = {
-            3,5,7,11,13,17,19,23,29,31,37,41,43,47,53,59,61,67,71,73,79,83,89,97,
-            101,103,107,109,113,127,131,137,139,149,151,157,163,167,173,179,181,191,193,197,199,
-            211,223,227,229,233,239,241,251,257,263,269,271,277,281,283,293,307,311,313,317,331,337,347,349,
-            353,359,367,373,379,383,389,397,401,409,419,421,431,433,439,443,449,457,461,463,467,479,487,491,499,
-            503,509,521,523,541,547,557,563,569,571,577,587,593,599,601,607,613,617,619,631,641,643,647,653,659
-        };
-        constexpr size_t nSp = sizeof(sp) / sizeof(sp[0]);
-        uint64_t rems[nSp];
-        uint8_t buf[128];
-        while (true) {
-            randomGet(buf, sizeof(buf));
-            buf[0] |= 0xC0;
-            buf[127] |= 0x01;
-            BigU base = BigU::fromBytesBE(buf, sizeof(buf));
-            for (size_t i = 0; i < nSp; i++) rems[i] = BigU::modSmall(base, sp[i]);
-            uint64_t rE = BigU::modSmall(base, 65537);
-            for (uint64_t step = 0; step < 2048; step++) {
-                uint64_t add2 = step * 2;
-                if ((rE + add2) % 65537 == 1) continue;
-                bool ok = true;
-                for (size_t i = 0; i < nSp; i++) {
-                    if ((rems[i] + add2) % sp[i] == 0) { ok = false; break; }
-                }
-                if (!ok) continue;
-                BigU cand = BigU::add(base, BigU(add2));
-                if (isProbablePrime(cand)) return cand;
-            }
-        }
-    }
-
-    static void derLen(std::vector<uint8_t>& out, size_t len) {
-        if (len < 128) out.push_back((uint8_t)len);
-        else if (len < 256) { out.push_back(0x81); out.push_back((uint8_t)len); }
-        else { out.push_back(0x82); out.push_back((uint8_t)(len >> 8)); out.push_back((uint8_t)len); }
-    }
-    static void derInt(std::vector<uint8_t>& out, const std::vector<uint8_t>& be) {
-        size_t st = 0;
-        while (st + 1 < be.size() && be[st] == 0) st++;
-        bool pad0 = (be[st] & 0x80) != 0;
-        out.push_back(0x02);
-        derLen(out, (be.size() - st) + (pad0 ? 1 : 0));
-        if (pad0) out.push_back(0x00);
-        out.insert(out.end(), be.begin() + st, be.end());
-    }
-
-    void generate() {
-        e = BigU(65537);
-        p = genPrime1024();
-        do { q = genPrime1024(); } while (BigU::cmp(p, q) == 0);
-        if (BigU::cmp(p, q) < 0) std::swap(p, q);
-        n = BigU::mul(p, q);
-        BigU p1 = BigU::sub(p, BigU(1));
-        BigU q1 = BigU::sub(q, BigU(1));
-        dp = BigU::modInv(e, p1);
-        dq = BigU::modInv(e, q1);
-        qinv = BigU::modInv(q, p);
-        montP.init(p);
-        montQ.init(q);
-
-        std::vector<uint8_t> rsaPub;
-        derInt(rsaPub, n.toBytesBE());
-        derInt(rsaPub, e.toBytesBE());
-        std::vector<uint8_t> seqPub;
-        seqPub.push_back(0x30); derLen(seqPub, rsaPub.size());
-        seqPub.insert(seqPub.end(), rsaPub.begin(), rsaPub.end());
-
-        std::vector<uint8_t> bitStr;
-        bitStr.push_back(0x00);
-        bitStr.insert(bitStr.end(), seqPub.begin(), seqPub.end());
-
-        static const uint8_t algId[] = {
-            0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00
-        };
-        std::vector<uint8_t> inner;
-        inner.insert(inner.end(), algId, algId + sizeof(algId));
-        inner.push_back(0x03); derLen(inner, bitStr.size());
-        inner.insert(inner.end(), bitStr.begin(), bitStr.end());
-
-        std::vector<uint8_t> spki;
-        spki.push_back(0x30); derLen(spki, inner.size());
-        spki.insert(spki.end(), inner.begin(), inner.end());
-        spkiB64 = b64Encode(spki.data(), spki.size(), false, true);
-    }
-
-    bool decryptOaepSha256(const std::string& ctB64, std::vector<uint8_t>& outMsg) const {
-        std::vector<uint8_t> ct = b64Decode(ctB64);
-        const size_t k = 256, hLen = 32;
-        if (ct.size() != k) return false;
-        BigU c = BigU::fromBytesBE(ct.data(), ct.size());
-        if (BigU::cmp(c, n) >= 0) return false;
-        BigU m1 = montP.pow(c, dp);
-        BigU m2 = montQ.pow(c, dq);
-        BigU m2p = BigU::mod(m2, p);
-        BigU diff = BigU::cmp(m1, m2p) >= 0 ? BigU::sub(m1, m2p) : BigU::sub(BigU::add(m1, p), m2p);
-        BigU h = BigU::mod(BigU::mul(qinv, diff), p);
-        BigU m = BigU::add(m2, BigU::mul(h, q));
-        std::vector<uint8_t> em = m.toBytesBE(k);
-
-        if (em[0] != 0x00) return false;
-        uint8_t maskedSeed[hLen], seedMask[hLen], seed[hLen];
-        std::memcpy(maskedSeed, em.data() + 1, hLen);
-        const size_t dbLen = k - hLen - 1;
-        std::vector<uint8_t> maskedDb(em.begin() + 1 + hLen, em.end());
-        std::vector<uint8_t> dbMask(dbLen), db(dbLen);
-        mgf1Sha256(maskedDb.data(), dbLen, seedMask, hLen);
-        for (size_t i = 0; i < hLen; i++) seed[i] = maskedSeed[i] ^ seedMask[i];
-        mgf1Sha256(seed, hLen, dbMask.data(), dbLen);
-        for (size_t i = 0; i < dbLen; i++) db[i] = maskedDb[i] ^ dbMask[i];
-
-        uint8_t lHash[hLen];
-        sha256((const uint8_t*)"", 0, lHash);
-        if (std::memcmp(db.data(), lHash, hLen) != 0) return false;
-        size_t i = hLen;
-        while (i < dbLen && db[i] == 0x00) i++;
-        if (i >= dbLen || db[i] != 0x01) return false;
-        outMsg.assign(db.begin() + i + 1, db.end());
-        return true;
-    }
-};
-
-static std::string jsonEscape(const std::string& s) {
-    std::string o;
-    o.reserve(s.size() + 8);
-    for (unsigned char c : s) {
-        if (c == '"') o += "\\\"";
-        else if (c == '\\') o += "\\\\";
-        else if (c == '\n') o += "\\n";
-        else if (c == '\r') o += "\\r";
-        else if (c == '\t') o += "\\t";
-        else if (c < 0x20) continue;
-        else o += (char)c;
-    }
-    return o;
-}
-
-static const char* DISCORD_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
-static const std::string& discordSuperProps() {
-    static std::string cached;
-    if (cached.empty()) {
-        const std::string props =
-            std::string("{\"os\":\"Windows\",\"browser\":\"Chrome\",\"device\":\"\",\"system_locale\":\"pt-BR\",")
-            + "\"browser_user_agent\":\"" + DISCORD_UA + "\","
-            + "\"browser_version\":\"131.0.0.0\",\"os_version\":\"10\","
-            + "\"referrer\":\"\",\"referring_domain\":\"\","
-            + "\"referrer_current\":\"\",\"referring_domain_current\":\"\","
-            + "\"release_channel\":\"stable\",\"client_build_number\":346580,"
-            + "\"client_event_source\":null}";
-        cached = b64Encode((const uint8_t*)props.data(), props.size(), false, true);
-    }
-    return cached;
-}
-
-static std::string sanitizeDiscordToken(std::string s) {
-    // remove aspas, espacos e quebras de linha
-    std::string out;
-    out.reserve(s.size());
-    for (char ch : s) {
-        if (ch == '"' || ch == '\'' || ch == '\r' || ch == '\n') continue;
-        out.push_back(ch);
-    }
-    while (!out.empty() && (out.front() == ' ' || out.front() == '\t')) out.erase(out.begin());
-    while (!out.empty() && (out.back() == ' ' || out.back() == '\t')) out.pop_back();
-    // remove prefixo Bearer (case-insensitive)
-    if (out.size() > 7) {
-        std::string pfx = out.substr(0, 7);
-        for (char& c : pfx) if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
-        if (pfx == "bearer ") {
-            out.erase(0, 7);
-            while (!out.empty() && (out.front() == ' ' || out.front() == '\t')) out.erase(out.begin());
-        }
-    }
-    return out;
-}
-
-static long discordHttp(const std::string& method, const std::string& url, const std::string& token,
-                        const std::string& jsonBody, std::string& out, SDL_atomic_t* cancel,
-                        const std::string& fingerprint = "") {
-    out.clear();
-    CURL* c = curl_easy_init();
-    if (!c) return 0;
-    curl_slist* h = nullptr;
-    std::string cleanTok = token.empty() ? "" : sanitizeDiscordToken(token);
-    if (!cleanTok.empty()) {
-        // Requisicoes autenticadas limpas: evita rejeicao 401/403 por fingerprint/build desatualizado
-        h = curl_slist_append(h, ("Authorization: " + cleanTok).c_str());
-        h = curl_slist_append(h, "Accept: application/json");
-        h = curl_slist_append(h, "Content-Type: application/json");
-    } else {
-        // Fluxo publico Remote Auth v2 (login por QR Code)
-        if (!fingerprint.empty()) h = curl_slist_append(h, ("X-Fingerprint: " + fingerprint).c_str());
-        h = curl_slist_append(h, "Accept: */*");
-        h = curl_slist_append(h, "Accept-Language: pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7");
-        h = curl_slist_append(h, "Origin: https://discord.com");
-        h = curl_slist_append(h, "Referer: https://discord.com/login");
-        h = curl_slist_append(h, "X-Discord-Locale: pt-BR");
-        h = curl_slist_append(h, ("X-Super-Properties: " + discordSuperProps()).c_str());
-        h = curl_slist_append(h, "Sec-Fetch-Dest: empty");
-        h = curl_slist_append(h, "Sec-Fetch-Mode: cors");
-        h = curl_slist_append(h, "Sec-Fetch-Site: same-origin");
-        if (!jsonBody.empty()) h = curl_slist_append(h, "Content-Type: application/json");
-    }
-    curl_easy_setopt(c, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(c, CURLOPT_HTTPHEADER, h);
-    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, memWrite);
-    curl_easy_setopt(c, CURLOPT_WRITEDATA, &out);
-    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 6L);
-    curl_easy_setopt(c, CURLOPT_TIMEOUT, 15L);
-    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(c, CURLOPT_USERAGENT, DISCORD_UA);
-    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, cancelCb);
-    curl_easy_setopt(c, CURLOPT_XFERINFODATA, cancel);
-    if (method == "POST") {
-        curl_easy_setopt(c, CURLOPT_POST, 1L);
-        curl_easy_setopt(c, CURLOPT_POSTFIELDS, jsonBody.c_str());
-        curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)jsonBody.size());
-    }
-    long code = 0;
-    if (curl_easy_perform(c) == CURLE_OK) curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
-    curl_easy_cleanup(c);
-    curl_slist_free_all(h);
-    return code;
-}
-
-// WebSocket RFC 6455 sobre libcurl CONNECT_ONLY (usa TLS nativo do Switch ssl:)
-struct CurlWs {
-    CURL* curl = nullptr;
-    std::vector<uint8_t> rx;
-    bool open = false;
-
-    bool sendAll(const uint8_t* data, size_t len, SDL_atomic_t* cancel) {
-        size_t sent = 0;
-        while (sent < len && (!cancel || !SDL_AtomicGet(cancel))) {
-            size_t n = 0;
-            CURLcode rc = curl_easy_send(curl, data + sent, len - sent, &n);
-            if (rc == CURLE_OK) sent += n;
-            else if (rc == CURLE_AGAIN) SDL_Delay(15);
-            else return false;
-        }
-        return sent == len;
-    }
-
-    bool connect(const char* host, const char* path, const char* origin, SDL_atomic_t* cancel) {
-        close();
-        curl = curl_easy_init();
-        if (!curl) return false;
-        std::string url = std::string("https://") + host + path;
-        curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-        curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 1L);
-        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
-        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
-        curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-        curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, cancelCb);
-        curl_easy_setopt(curl, CURLOPT_XFERINFODATA, cancel);
-        if (curl_easy_perform(curl) != CURLE_OK) { close(); return false; }
-
-        uint8_t kb[16];
-        randomGet(kb, sizeof(kb));
-        std::string wsKey = b64Encode(kb, sizeof(kb), false, true);
-        std::string req = std::string("GET ") + path + " HTTP/1.1\r\n"
-                        + "Host: " + host + "\r\n"
-                        + "Upgrade: websocket\r\n"
-                        + "Connection: Upgrade\r\n"
-                        + "Origin: " + origin + "\r\n"
-                        + "Sec-WebSocket-Key: " + wsKey + "\r\n"
-                        + "Sec-WebSocket-Version: 13\r\n"
-                        + "User-Agent: " + DISCORD_UA + "\r\n\r\n";
-        if (!sendAll((const uint8_t*)req.data(), req.size(), cancel)) { close(); return false; }
-
-        std::string hdr;
-        uint8_t buf[2048];
-        Uint32 deadline = SDL_GetTicks() + 10000;
-        while (SDL_GetTicks() < deadline && (!cancel || !SDL_AtomicGet(cancel))) {
-            size_t n = 0;
-            CURLcode rc = curl_easy_recv(curl, buf, sizeof(buf), &n);
-            if (rc == CURLE_OK && n > 0) {
-                hdr.append((char*)buf, n);
-                size_t end = hdr.find("\r\n\r\n");
-                if (end != std::string::npos) {
-                    if (hdr.find(" 101 ") == std::string::npos) { close(); return false; }
-                    if (end + 4 < hdr.size())
-                        rx.assign(hdr.begin() + end + 4, hdr.end());
-                    open = true;
-                    return true;
-                }
-            } else if (rc == CURLE_AGAIN) SDL_Delay(20);
-            else { close(); return false; }
-        }
-        close();
-        return false;
-    }
-
-    bool sendFrame(uint8_t opcode, const uint8_t* payload, size_t len, SDL_atomic_t* cancel) {
-        if (!open || !curl) return false;
-        std::vector<uint8_t> fr;
-        fr.reserve(len + 14);
-        fr.push_back((uint8_t)(0x80 | (opcode & 0x0F)));
-        if (len < 126) fr.push_back((uint8_t)(0x80 | len));
-        else if (len <= 0xFFFF) {
-            fr.push_back(0x80 | 126);
-            fr.push_back((uint8_t)(len >> 8));
-            fr.push_back((uint8_t)(len & 0xFF));
-        } else {
-            fr.push_back(0x80 | 127);
-            for (int i = 7; i >= 0; i--) fr.push_back((uint8_t)((uint64_t)len >> (i * 8)));
-        }
-        uint8_t mask[4];
-        randomGet(mask, 4);
-        fr.insert(fr.end(), mask, mask + 4);
-        for (size_t i = 0; i < len; i++) fr.push_back((uint8_t)(payload[i] ^ mask[i & 3]));
-        return sendAll(fr.data(), fr.size(), cancel);
-    }
-
-    bool sendText(const std::string& msg, SDL_atomic_t* cancel) {
-        return sendFrame(0x1, (const uint8_t*)msg.data(), msg.size(), cancel);
-    }
-
-    // 1 = mensagem recebida, 0 = sem dados ainda, -1 = desconectado
-    int pollText(std::string& out, SDL_atomic_t* cancel) {
-        if (!open || !curl) return -1;
-        uint8_t buf[4096];
-        size_t n = 0;
-        CURLcode rc = curl_easy_recv(curl, buf, sizeof(buf), &n);
-        if (rc == CURLE_OK) {
-            if (n == 0) { close(); return -1; }
-            rx.insert(rx.end(), buf, buf + n);
-        } else if (rc != CURLE_AGAIN) {
-            close();
-            return -1;
-        }
-        while (rx.size() >= 2) {
-            uint8_t op = rx[0] & 0x0F;
-            bool masked = (rx[1] & 0x80) != 0;
-            uint64_t plen = rx[1] & 0x7F;
-            size_t off = 2;
-            if (plen == 126) {
-                if (rx.size() < 4) return 0;
-                plen = ((uint64_t)rx[2] << 8) | rx[3];
-                off = 4;
-            } else if (plen == 127) {
-                if (rx.size() < 10) return 0;
-                plen = 0;
-                for (int i = 0; i < 8; i++) plen = (plen << 8) | rx[2 + i];
-                off = 10;
-            }
-            if (masked) off += 4;
-            if (plen > 2 * 1024 * 1024) { close(); return -1; }
-            if (rx.size() < off + (size_t)plen) return 0;
-            std::string body;
-            body.resize((size_t)plen);
-            for (size_t i = 0; i < (size_t)plen; i++)
-                body[i] = (char)(masked ? (rx[off + i] ^ rx[off - 4 + (i & 3)]) : rx[off + i]);
-            rx.erase(rx.begin(), rx.begin() + off + (size_t)plen);
-            if (op == 0x8) { close(); return -1; }
-            if (op == 0x9) { sendFrame(0xA, (const uint8_t*)body.data(), body.size(), cancel); continue; }
-            if (op == 0xA) continue;
-            if (op == 0x1 || op == 0x2) { out.swap(body); return 1; }
-        }
-        return 0;
-    }
-
-    void close() {
-        if (curl) { curl_easy_cleanup(curl); curl = nullptr; }
-        rx.clear();
-        open = false;
-    }
-    ~CurlWs() { close(); }
-};
-
-// ============================================================================
-//  Discord: Remote Auth v2 (QR real) + cliente completo (DMs, servidores, chat)
-// ============================================================================
-struct DiscEntry {
-    std::string id, name, sub, lastMsgId;
-    bool isDm = false;
-};
-struct DiscMsg {
-    std::string author, time, content, id;
-};
-struct DiscAccount {
-    std::string name, token;
-};
-
-struct Discord {
-    bool curlReady = false;
-    bool richPresence = true;
-    bool connected = false;
-    bool authRunning = false;
-    bool clientBusy = false;
-    std::string token;
-    std::string username;
-    std::string status = "Pressione A para gerar o QR Code";
-    QrCode qr;
-    std::string qrText;
-    bool hasQr = false;
-
-    // Cliente completo no Switch
-    int col = 0;                 // 0 = servidores/DMs, 1 = canais, 2 = chat
-    int guildSel = 0;            // 0 = Mensagens Diretas, 1..N = guilds
-    int chanSel = 0;
-    int chatScroll = 0;          // 0 = mensagens mais recentes
-    std::string activeGuildId, activeChanId, activeChanName = "Selecione um canal";
-    std::vector<DiscEntry> guilds;
-    std::vector<DiscEntry> channels;
-    std::vector<DiscMsg> messages;
-    Uint32 nextRefreshMs = 0;
-
-    // Threads de Remote Auth e API
-    SDL_Thread* authThread = nullptr;
-    SDL_Thread* apiThread = nullptr;
-    SDL_mutex* mtx = nullptr;
-    SDL_atomic_t authDone, authCancel, apiDone, apiCancel;
-
-    // Shared auth (mtx)
-    std::string shStatus, shQrUrl, shToken, shUser;
-    bool shQrDirty = false, shGotToken = false, shAuthOk = false;
-
-    // Shared API (mtx)
-    enum ApiOp { API_NONE, API_HOME, API_CHANNELS, API_MESSAGES, API_SEND };
-    ApiOp apiOp = API_NONE;
-    std::string apiToken, apiTargetId, apiText, apiReply, apiError, apiUser;
-
-    // Contas salvas neste console e menu de contas
-    std::vector<DiscAccount> accounts;
-    bool accountsOpen = false;
-    int accountSel = 0;
-    std::vector<DiscEntry> apiGuilds, apiChannels;
-    std::vector<DiscMsg> apiMsgs;
-    bool apiAuthOk = false;
-
-    static std::string readTrimmedFile(const char* path) {
-        FILE* f = fopen(path, "r");
-        if (!f) return "";
-        char buf[512] = {0};
-        if (!fgets(buf, sizeof(buf), f)) buf[0] = 0;
-        fclose(f);
-        std::string s(buf);
-        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
-        size_t st = 0;
-        while (st < s.size() && (s[st] == ' ' || s[st] == '\t')) st++;
-        return s.substr(st);
-    }
-    static bool writeTextFile(const char* path, const std::string& val) {
-        FILE* f = fopen(path, "w");
-        if (!f) return false;
-        bool ok = fputs(val.c_str(), f) >= 0;
-        return fclose(f) == 0 && ok;
-    }
-    void saveCfg() { writeTextFile(BASE_DIR "/discord_cfg.txt", richPresence ? "1\n" : "0\n"); }
-
-    void setAuthStatus(const std::string& s) {
-        SDL_LockMutex(mtx);
-        shStatus = s;
-        SDL_UnlockMutex(mtx);
-    }
-
-    static int remoteAuthRun(void* arg) {
-        Discord* d = (Discord*)arg;
-        svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1U << 1);
-        d->setAuthStatus("Gerando chaves RSA-2048 seguras...");
-        Rsa2048 rsa;
-        rsa.generate();
-        if (SDL_AtomicGet(&d->authCancel)) { SDL_AtomicSet(&d->authDone, 1); return 0; }
-
-        d->setAuthStatus("Preparando sessão segura do Discord...");
-        std::string sessionFp;
-        {
-            std::string expBody;
-            if (discordHttp("GET", "https://discord.com/api/v9/experiments", "", "", expBody, &d->authCancel) == 200) {
-                const char* ep = expBody.c_str();
-                JVal exp = jsonParse(ep);
-                const JVal* fpv = exp.get("fingerprint");
-                if (fpv && !fpv->str.empty() && fpv->str != "null") sessionFp = fpv->str;
-            }
-        }
-        if (SDL_AtomicGet(&d->authCancel)) { SDL_AtomicSet(&d->authDone, 1); return 0; }
-
-        d->setAuthStatus("Conectando ao servidor do Discord...");
-        CurlWs ws;
-        if (!ws.connect("remote-auth-gateway.discord.gg", "/?v=2", "https://discord.com", &d->authCancel)) {
-            d->setAuthStatus("Falha ao conectar no Remote Auth do Discord");
-            SDL_AtomicSet(&d->authDone, 1);
-            return 0;
-        }
-
-        Uint32 hbInterval = 41250;
-        Uint32 nextHb = SDL_GetTicks() + hbInterval;
-        Uint32 expireAt = SDL_GetTicks() + 115000;
-        while (!SDL_AtomicGet(&d->authCancel) && SDL_GetTicks() < expireAt) {
-            if (SDL_GetTicks() >= nextHb) {
-                ws.sendText("{\"op\":\"heartbeat\"}", &d->authCancel);
-                nextHb = SDL_GetTicks() + hbInterval;
-            }
-            std::string msg;
-            int r = ws.pollText(msg, &d->authCancel);
-            if (r < 0) {
-                d->setAuthStatus("Conexão encerrada. Pressione A para novo QR");
-                break;
-            }
-            if (r == 0) { SDL_Delay(35); continue; }
-
-            const char* p = msg.c_str();
-            JVal root = jsonParse(p);
-            const JVal* opV = root.get("op");
-            if (!opV) continue;
-            const std::string& op = opV->str;
-
-            if (op == "hello") {
-                const JVal* hbi = root.get("heartbeat_interval");
-                if (hbi) {
-                    int v = atoi(hbi->str.c_str());
-                    if (v > 2000) hbInterval = (Uint32)v;
-                }
-                nextHb = SDL_GetTicks() + hbInterval;
-                ws.sendText("{\"op\":\"init\",\"encoded_public_key\":\"" + rsa.spkiB64 + "\"}", &d->authCancel);
-                d->setAuthStatus("Aguardando QR Code do Discord...");
-            } else if (op == "nonce_proof") {
-                const JVal* enc = root.get("encrypted_nonce");
-                std::vector<uint8_t> dec;
-                if (!enc || !rsa.decryptOaepSha256(enc->str, dec)) {
-                    d->setAuthStatus("Erro na verificação de segurança (nonce)");
-                    break;
-                }
-                uint8_t hash[32];
-                sha256(dec.data(), dec.size(), hash);
-                std::string proof = b64Encode(hash, 32, true, false);
-                ws.sendText("{\"op\":\"nonce_proof\",\"proof\":\"" + proof + "\"}", &d->authCancel);
-            } else if (op == "pending_remote_init") {
-                const JVal* fp = root.get("fingerprint");
-                if (fp && !fp->str.empty()) {
-                    SDL_LockMutex(d->mtx);
-                    d->shQrUrl = "https://discord.com/ra/" + fp->str;
-                    d->shQrDirty = true;
-                    d->shStatus = "Escaneie no app do Discord no celular!";
-                    SDL_UnlockMutex(d->mtx);
-                }
-            } else if (op == "pending_ticket") {
-                const JVal* enc = root.get("encrypted_user_payload");
-                std::vector<uint8_t> dec;
-                std::string uName = "sua conta";
-                if (enc && rsa.decryptOaepSha256(enc->str, dec)) {
-                    std::string payload((const char*)dec.data(), dec.size());
-                    size_t last = payload.rfind(':');
-                    if (last != std::string::npos && last + 1 < payload.size()) uName = payload.substr(last + 1);
-                }
-                d->setAuthStatus("QR lido! Confirme o login no celular (" + uName + ")");
-            } else if (op == "pending_login") {
-                const JVal* tk = root.get("ticket");
-                if (!tk || tk->str.empty()) {
-                    d->setAuthStatus("Ticket de login vazio");
-                    break;
-                }
-                d->setAuthStatus("Finalizando login no Switch...");
-                std::string body;
-                long code = discordHttp("POST", "https://discord.com/api/v9/users/@me/remote-auth/login",
-                                        "", "{\"ticket\":\"" + jsonEscape(tk->str) + "\"}", body, &d->authCancel, sessionFp);
-                const char* jp = body.c_str();
-                JVal res = jsonParse(jp);
-                const JVal* encTok = res.get("encrypted_token");
-                std::vector<uint8_t> decTok;
-                if (code == 200 && encTok && rsa.decryptOaepSha256(encTok->str, decTok)) {
-                    std::string finalTok((const char*)decTok.data(), decTok.size());
-                    SDL_LockMutex(d->mtx);
-                    d->shToken = finalTok;
-                    d->shGotToken = true;
-                    d->shAuthOk = true;
-                    d->shStatus = "Login aprovado! Carregando Discord...";
-                    SDL_UnlockMutex(d->mtx);
-                } else if (code == 200 && encTok) {
-                    d->setAuthStatus("Erro ao descriptografar token RSA. Pressione A");
-                } else {
-                    const JVal* cap = res.get("captcha_key");
-                    const JVal* msgV = res.get("message");
-                    const JVal* codV = res.get("code");
-                    if (cap || body.find("captcha-required") != std::string::npos || body.find("captcha_sitekey") != std::string::npos) {
-                        d->setAuthStatus("Discord pediu CAPTCHA neste QR. Tente A (novo QR) ou Y (token).");
-                    } else if (msgV && !msgV->str.empty()) {
-                        std::string extra = (codV && !codV->str.empty()) ? (" #" + codV->str) : "";
-                        d->setAuthStatus(format("HTTP %ld%s: %s", code, extra.c_str(), msgV->str.c_str()));
-                    } else if (!body.empty()) {
-                        std::string snip = body.substr(0, std::min<size_t>(96, body.size()));
-                        d->setAuthStatus(format("HTTP %ld: %s", code, snip.c_str()));
-                    } else {
-                        d->setAuthStatus(format("Erro ao trocar ticket (HTTP %ld)", code));
-                    }
-                }
-                break;
-            } else if (op == "cancel") {
-                d->setAuthStatus("Login cancelado no celular. Pressione A");
-                break;
-            }
-        }
-        ws.close();
-        SDL_AtomicSet(&d->authDone, 1);
-        return 0;
-    }
-
-    static std::string shortTime(const std::string& iso) {
-        size_t t = iso.find('T');
-        if (t != std::string::npos && t + 6 <= iso.size()) return iso.substr(t + 1, 5);
-        return "";
-    }
-
-    static int apiRun(void* arg) {
-        Discord* d = (Discord*)arg;
-        svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1U << 1);
-        SDL_LockMutex(d->mtx);
-        ApiOp op = d->apiOp;
-        std::string tok = d->apiToken, tid = d->apiTargetId, txt = d->apiText, replyTo = d->apiReply;
-        SDL_UnlockMutex(d->mtx);
-
-        std::string err, user;
-        bool authOk = false;
-        std::vector<DiscEntry> outG, outC;
-        std::vector<DiscMsg> outM;
-        std::string body;
-
-        if (op == API_HOME) {
-            long c1 = discordHttp("GET", "https://discord.com/api/v9/users/@me", tok, "", body, &d->apiCancel);
-            if (c1 == 200) {
-                const char* p = body.c_str();
-                JVal u = jsonParse(p);
-                const JVal* gn = u.get("global_name");
-                const JVal* un = u.get("username");
-                if (gn && !gn->str.empty() && gn->str != "null") user = gn->str;
-                else if (un && !un->str.empty()) user = un->str;
-                else user = "Discord";
-                authOk = true;
-            } else if (c1 == 401) {
-                err = "Token inválido ou expirado";
-            } else {
-                err = format("Erro de conexão (HTTP %ld)", c1);
-            }
-            if (authOk) {
-                outG.push_back({"@me", "Mensagens Diretas", "DMs", "", true});
-                if (discordHttp("GET", "https://discord.com/api/v9/users/@me/guilds", tok, "", body, &d->apiCancel) == 200) {
-                    const char* p = body.c_str();
-                    JVal list = jsonParse(p);
-                    for (const JVal& g : list.arr) {
-                        const JVal* id = g.get("id");
-                        const JVal* nm = g.get("name");
-                        if (id && nm) outG.push_back({id->str, nm->str, "Servidor", "", false});
-                    }
-                }
-                if (discordHttp("GET", "https://discord.com/api/v9/users/@me/channels", tok, "", body, &d->apiCancel) == 200) {
-                    const char* p = body.c_str();
-                    JVal list = jsonParse(p);
-                    for (const JVal& ch : list.arr) {
-                        const JVal* id = ch.get("id");
-                        if (!id) continue;
-                        std::string label;
-                        const JVal* nm = ch.get("name");
-                        if (nm && !nm->str.empty() && nm->str != "null") label = nm->str;
-                        else {
-                            const JVal* rec = ch.get("recipients");
-                            if (rec) {
-                                for (const JVal& r : rec->arr) {
-                                    const JVal* rgn = r.get("global_name");
-                                    const JVal* run = r.get("username");
-                                    std::string rn = (rgn && !rgn->str.empty() && rgn->str != "null") ? rgn->str
-                                                   : (run ? run->str : "");
-                                    if (!rn.empty()) {
-                                        if (!label.empty()) label += ", ";
-                                        label += rn;
-                                    }
-                                }
-                            }
-                        }
-                        if (label.empty()) label = "DM";
-                        const JVal* lm = ch.get("last_message_id");
-                        std::string lmid = (lm && lm->str != "null") ? lm->str : "";
-                        outC.push_back({id->str, label, "DM", lmid, true});
-                    }
-                    std::sort(outC.begin(), outC.end(), [](const DiscEntry& a, const DiscEntry& b) {
-                        if (a.lastMsgId.size() != b.lastMsgId.size()) return a.lastMsgId.size() > b.lastMsgId.size();
-                        return a.lastMsgId > b.lastMsgId;
-                    });
-                }
-            }
-        } else if (op == API_CHANNELS) {
-            if (tid == "@me") {
-                if (discordHttp("GET", "https://discord.com/api/v9/users/@me/channels", tok, "", body, &d->apiCancel) == 200) {
-                    const char* p = body.c_str();
-                    JVal list = jsonParse(p);
-                    for (const JVal& ch : list.arr) {
-                        const JVal* id = ch.get("id");
-                        if (!id) continue;
-                        std::string label;
-                        const JVal* nm = ch.get("name");
-                        if (nm && !nm->str.empty() && nm->str != "null") label = nm->str;
-                        else {
-                            const JVal* rec = ch.get("recipients");
-                            if (rec) {
-                                for (const JVal& r : rec->arr) {
-                                    const JVal* rgn = r.get("global_name");
-                                    const JVal* run = r.get("username");
-                                    std::string rn = (rgn && !rgn->str.empty() && rgn->str != "null") ? rgn->str
-                                                   : (run ? run->str : "");
-                                    if (!rn.empty()) { if (!label.empty()) label += ", "; label += rn; }
-                                }
-                            }
-                        }
-                        if (label.empty()) label = "DM";
-                        const JVal* lm = ch.get("last_message_id");
-                        std::string lmid = (lm && lm->str != "null") ? lm->str : "";
-                        outC.push_back({id->str, label, "DM", lmid, true});
-                    }
-                    std::sort(outC.begin(), outC.end(), [](const DiscEntry& a, const DiscEntry& b) {
-                        if (a.lastMsgId.size() != b.lastMsgId.size()) return a.lastMsgId.size() > b.lastMsgId.size();
-                        return a.lastMsgId > b.lastMsgId;
-                    });
-                } else err = "Falha ao carregar DMs";
-            } else {
-                long code = discordHttp("GET", "https://discord.com/api/v9/guilds/" + tid + "/channels", tok, "", body, &d->apiCancel);
-                if (code == 200) {
-                    const char* p = body.c_str();
-                    JVal list = jsonParse(p);
-                    for (const JVal& ch : list.arr) {
-                        const JVal* tp = ch.get("type");
-                        const JVal* id = ch.get("id");
-                        const JVal* nm = ch.get("name");
-                        if (!id || !nm || !tp) continue;
-                        if (tp->str == "0" || tp->str == "5")
-                            outC.push_back({id->str, "# " + nm->str, "texto", "", false});
-                    }
-                } else err = format("Erro ao listar canais (%ld)", code);
-            }
-        } else if (op == API_MESSAGES || op == API_SEND) {
-            if (op == API_SEND) {
-                std::string payload = "{\"content\":\"" + jsonEscape(txt) + "\"";
-                if (!replyTo.empty())
-                    payload += ",\"message_reference\":{\"message_id\":\"" + jsonEscape(replyTo) + "\"}";
-                payload += "}";
-                long sc = discordHttp("POST", "https://discord.com/api/v9/channels/" + tid + "/messages", tok, payload, body, &d->apiCancel);
-                if (sc != 200 && sc != 201) err = format("Falha ao enviar (HTTP %ld)", sc);
-            }
-            long mc = discordHttp("GET", "https://discord.com/api/v9/channels/" + tid + "/messages?limit=25", tok, "", body, &d->apiCancel);
-            if (mc == 200) {
-                const char* p = body.c_str();
-                JVal list = jsonParse(p);
-                for (int i = (int)list.arr.size() - 1; i >= 0; i--) {
-                    const JVal& m = list.arr[i];
-                    DiscMsg dm;
-                    const JVal* mid = m.get("id");
-                    if (mid) dm.id = mid->str;
-                    const JVal* au = m.get("author");
-                    if (au) {
-                        const JVal* gn = au->get("global_name");
-                        const JVal* un = au->get("username");
-                        dm.author = (gn && !gn->str.empty() && gn->str != "null") ? gn->str
-                                  : (un ? un->str : "Usuário");
-                    }
-                    const JVal* ts = m.get("timestamp");
-                    if (ts) dm.time = shortTime(ts->str);
-                    const JVal* ct = m.get("content");
-                    dm.content = ct ? ct->str : "";
-                    if (dm.content.empty()) {
-                        const JVal* att = m.get("attachments");
-                        if (att && !att->arr.empty()) dm.content = "[anexo]";
-                        else dm.content = "[mídia/embed]";
-                    }
-                    outM.push_back(dm);
-                }
-            } else if (err.empty()) {
-                err = format("Sem permissão ou erro ao ler chat (%ld)", mc);
-            }
-        }
-
-        SDL_LockMutex(d->mtx);
-        d->apiError = err;
-        d->apiAuthOk = authOk;
-        d->apiUser = user;
-        d->apiGuilds.swap(outG);
-        d->apiChannels.swap(outC);
-        d->apiMsgs.swap(outM);
-        SDL_UnlockMutex(d->mtx);
-        SDL_AtomicSet(&d->apiDone, 1);
-        return 0;
-    }
-
-    void startAuth() {
-        if (!curlReady) { status = "Sem rede para iniciar o QR Code"; return; }
-        stopAuth();
-        SDL_AtomicSet(&authDone, 0);
-        SDL_AtomicSet(&authCancel, 0);
-        SDL_LockMutex(mtx);
-        shQrDirty = false;
-        shGotToken = false;
-        shAuthOk = false;
-        shStatus = "Iniciando login por QR Code...";
-        SDL_UnlockMutex(mtx);
-        hasQr = false;
-        authRunning = true;
-        authThread = SDL_CreateThreadWithStackSize(remoteAuthRun, "discord_ra", 512 * 1024, this);
-        if (!authThread) {
-            authRunning = false;
-            status = "Sem memória para gerar o QR agora";
-        }
-    }
-
-    void stopAuth() {
-        if (authThread) {
-            SDL_AtomicSet(&authCancel, 1);
-            SDL_WaitThread(authThread, nullptr);
-            authThread = nullptr;
-        }
-        authRunning = false;
-    }
-
-    void startApi(ApiOp op, const std::string& targetId = "", const std::string& text = "", const std::string& reply = "") {
-        if (!curlReady || token.empty() || apiThread) return;
-        SDL_AtomicSet(&apiDone, 0);
-        SDL_AtomicSet(&apiCancel, 0);
-        SDL_LockMutex(mtx);
-        apiOp = op;
-        apiToken = token;
-        apiTargetId = targetId;
-        apiText = text;
-        apiReply = reply;
-        SDL_UnlockMutex(mtx);
-        clientBusy = true;
-        apiThread = SDL_CreateThreadWithStackSize(apiRun, "discord_api", 512 * 1024, this);
-        if (!apiThread) {
-            clientBusy = false;
-            status = "Sem memória para conectar agora";
-        }
-    }
-
-    void loadAccounts() {
-        accounts.clear();
-        FILE* f = fopen(BASE_DIR "/discord_accounts.txt", "r");
-        if (!f) return;
-        char buf[640];
-        while (accounts.size() < 8 && fgets(buf, sizeof(buf), f)) {
-            std::string line(buf);
-            while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
-            size_t tab = line.find('\t');
-            if (tab == std::string::npos) continue;
-            accounts.push_back({line.substr(0, tab), sanitizeDiscordToken(line.substr(tab + 1))});
-        }
-        fclose(f);
-    }
-    void saveAccounts() {
-        FILE* f = fopen(BASE_DIR "/discord_accounts.txt", "w");
-        if (!f) return;
-        for (auto& a : accounts) fprintf(f, "%s\t%s\n", a.name.c_str(), a.token.c_str());
-        fclose(f);
-    }
-    void forgetToken(const std::string& t) {
-        accounts.erase(std::remove_if(accounts.begin(), accounts.end(),
-                       [&](const DiscAccount& a) { return a.token == t; }), accounts.end());
-    }
-    void rememberAccount() {
-        if (token.empty()) return;
-        forgetToken(token);
-        accounts.insert(accounts.begin(), {username, token});
-        if (accounts.size() > 8) accounts.resize(8);
-        saveAccounts();
-    }
-    void signOut() {
-        forgetToken(token);
-        saveAccounts();
-        disconnect();
-    }
-
-    void init(bool curlOk) {
-        loadAccounts();
-        curlReady = curlOk;
-        mtx = SDL_CreateMutex();
-        SDL_AtomicSet(&authDone, 0);
-        SDL_AtomicSet(&authCancel, 0);
-        SDL_AtomicSet(&apiDone, 0);
-        SDL_AtomicSet(&apiCancel, 0);
-        std::string cfg = readTrimmedFile(BASE_DIR "/discord_cfg.txt");
-        if (cfg == "0") richPresence = false;
-        token = sanitizeDiscordToken(readTrimmedFile(BASE_DIR "/discord_token.txt"));
-        if (!token.empty()) {
-            status = "Conectando à sua conta...";
-            if (curlReady) startApi(API_HOME);
-        }
-    }
-
-    void setToken(const std::string& newTok) {
-        std::string clean = sanitizeDiscordToken(newTok);
-        if (clean.empty()) {
-            status = "Token vazio. Tente novamente.";
-            return;
-        }
-        token = clean;
-        stopAuth();
-        writeTextFile(BASE_DIR "/discord_token.txt", token + "\n");
-        connected = false;
-        username.clear();
-        status = "Validando conta no Discord...";
-        if (curlReady) startApi(API_HOME);
-    }
-
-    void disconnect() {
-        stopAuth();
-        if (apiThread) {
-            SDL_AtomicSet(&apiCancel, 1);
-            SDL_WaitThread(apiThread, nullptr);
-            apiThread = nullptr;
-        }
-        clientBusy = false;
-        connected = false;
-        hasQr = false;
-        token.clear();
-        username.clear();
-        guilds.clear();
-        channels.clear();
-        messages.clear();
-        activeGuildId.clear();
-        activeChanId.clear();
-        activeChanName = "Selecione um canal";
-        guildSel = chanSel = chatScroll = col = 0;
-        remove(BASE_DIR "/discord_token.txt");
-        status = "Desconectado. Pressione A para novo QR";
-    }
-
-    void poll(bool uiOpen) {
-        // Atualiza status/QR em tempo real enquanto auth roda
-        if (authRunning) {
-            std::string newUrl, newSt;
-            bool dirty = false;
-            SDL_LockMutex(mtx);
-            newSt = shStatus;
-            if (shQrDirty) { newUrl = shQrUrl; shQrDirty = false; dirty = true; }
-            SDL_UnlockMutex(mtx);
-            if (!newSt.empty()) status = newSt;
-            if (dirty && !newUrl.empty()) {
-                qrText = newUrl;
-                hasQr = QrCode::encode(qrText, qr);
-            }
-            if (authThread && SDL_AtomicGet(&authDone)) {
-                SDL_WaitThread(authThread, nullptr);
-                authThread = nullptr;
-                authRunning = false;
-                bool gotTok = false;
-                std::string tok;
-                SDL_LockMutex(mtx);
-                gotTok = shGotToken && shAuthOk;
-                tok = shToken;
-                status = shStatus;
-                SDL_UnlockMutex(mtx);
-                if (gotTok && !tok.empty()) setToken(tok);
-            }
-        }
-        if (apiThread && SDL_AtomicGet(&apiDone)) {
-            SDL_WaitThread(apiThread, nullptr);
-            apiThread = nullptr;
-            clientBusy = false;
-            ApiOp op;
-            std::string err, user;
-            bool aok = false;
-            std::vector<DiscEntry> og, oc;
-            std::vector<DiscMsg> om;
-            SDL_LockMutex(mtx);
-            op = apiOp;
-            err = apiError;
-            user = apiUser;
-            aok = apiAuthOk;
-            og.swap(apiGuilds);
-            oc.swap(apiChannels);
-            om.swap(apiMsgs);
-            SDL_UnlockMutex(mtx);
-            if (op == API_HOME) {
-                if (aok) {
-                    connected = true;
-                    username = user;
-                    rememberAccount();
-                    guilds.swap(og);
-                    channels.swap(oc);
-                    guildSel = 0;
-                    chanSel = 0;
-                    chatScroll = 0;
-                    activeGuildId = "@me";
-                    status = "Conectado como " + user;
-                    if (!channels.empty()) {
-                        activeChanId = channels[0].id;
-                        activeChanName = channels[0].name;
-                        startApi(API_MESSAGES, activeChanId);
-                    }
-                } else {
-                    // Mantem discord_token.txt salvo em caso de erro de rede/HTTP; so apaga ao desconectar com '-'
-                    connected = false;
-                    status = err.empty() ? "Falha ao autenticar" : err;
-                }
-            } else if (op == API_CHANNELS) {
-                if (err.empty()) {
-                    channels.swap(oc);
-                    chanSel = 0;
-                    chatScroll = 0;
-                    if (!channels.empty()) {
-                        activeChanId = channels[0].id;
-                        activeChanName = channels[0].name;
-                        startApi(API_MESSAGES, activeChanId);
-                    } else {
-                        activeChanId.clear();
-                        activeChanName = "Sem canais";
-                        messages.clear();
-                    }
-                } else status = err;
-            } else if (op == API_MESSAGES || op == API_SEND) {
-                if (!om.empty() || err.empty()) messages.swap(om);
-                if (!err.empty()) status = err;
-                nextRefreshMs = SDL_GetTicks() + 5000;
-            }
-        }
-        // Auto-atualizacao do chat aberto a cada 5s
-        if (uiOpen && connected && !clientBusy && !activeChanId.empty() && SDL_GetTicks() >= nextRefreshMs) {
-            nextRefreshMs = SDL_GetTicks() + 5000;
-            startApi(API_MESSAGES, activeChanId);
-        }
-    }
-
-    void shutdown() {
-        stopAuth();
-        if (apiThread) {
-            SDL_AtomicSet(&apiCancel, 1);
-            SDL_WaitThread(apiThread, nullptr);
-            apiThread = nullptr;
-        }
-        if (mtx) { SDL_DestroyMutex(mtx); mtx = nullptr; }
-    }
-};
-static Discord gDiscord;
 
 // ============================================================================
 //  Estado do aplicativo
@@ -3978,7 +2194,7 @@ enum Action {
     ACT_SYS_THEME, ACT_CONTROLLERS, ACT_NET, ACT_AIRPLANE, ACT_WIFI_MANUAL, ACT_WIFI_APPLET, ACT_BT_TOGGLE, ACT_BT_PROBE,
     ACT_MII, ACT_NEWUSER, ACT_USER_DETAIL, ACT_USER_USE, ACT_USER_NICK, ACT_USER_ICON,
     ACT_POWER, ACT_REBOOT, ACT_REBOOT_ASK, ACT_PAYLOAD, ACT_PAYLOAD_ASK, ACT_SHUTDOWN_ASK,
-    ACT_THEME, ACT_COLOR, ACT_LOGO, ACT_DISCORD,
+    ACT_THEME, ACT_COLOR, ACT_LOGO,
     ACT_SET_MAIN, ACT_SET_NET, ACT_SET_BT, ACT_SET_DATA, ACT_SET_DATA_APP, ACT_APP_DEL_ASK, ACT_APP_DEL_DO,
     ACT_SAVE_DEL_ASK1, ACT_SAVE_DEL_ASK2, ACT_SAVE_DEL_DO,
     ACT_SET_DISPLAY, ACT_SET_USERS, ACT_SET_SYS, ACT_SET_LAUNCHER,
@@ -4010,6 +2226,7 @@ struct Menu {
 struct App {
     bool running = true;
     bool locked = false;
+    float lockHold = 0;   // ignora o botao usado para acordar
     bool grid = false;
     int lastGridPage = -1;
     float enter = 0, hx = 0, hy = 0;
@@ -4053,7 +2270,6 @@ struct App {
     float returnTime = 0;
     float settingsAnim = 0.0f;
     float settingsEnter = 0.0f;
-    bool discordOpen = false;
     bool controllersOpen = false;
     int ctrlSel = 0;
     float rumbleTime = 0.0f;
@@ -4374,7 +2590,6 @@ static void openSettings(int sel = 0) {
         {"Controles e Sensores", ACT_CONTROLLERS},
         {"Tela e Som", ACT_SET_DISPLAY},
         {"Usuários e Miis", ACT_SET_USERS},
-        {"Discord", ACT_DISCORD},
         {"Sistema e Energia", ACT_SET_SYS},
         {"Personalização do Launcher", ACT_SET_LAUNCHER},
         {"Voltar", ACT_CLOSE}
@@ -4787,14 +3002,6 @@ static Result prepareApp(u64 appId) {
     return 0;
 }
 
-// Credenciais e threads so sao carregadas quando o usuario abre o Discord.
-static void openDiscord() {
-    if (!gDiscord.mtx) gDiscord.init(gWalls.netReady);
-    else gDiscord.curlReady = gWalls.netReady;
-    gDiscord.accountsOpen = false;
-    app.discordOpen = true;
-}
-
 static void launchGame() {
     Item* g = current();
     if (!g || app.launchTime > 0) return;
@@ -5151,12 +3358,21 @@ static void pollJob() {
         const char* stem = gJob.logo ? "logo" : gJob.hero ? "bg" : "cover";
         std::string ext = gJob.ext.empty() ? ".png" : gJob.ext;
         std::string final = dir + "/" + stem + ext;
-        removeMediaFiles(dir, stem);
+        // Guarda a imagem antiga ate a nova estar salva, para ela nao sumir em caso de falha.
+        const std::string old = findMediaFile(dir, stem);
+        const std::string bak = dir + "/old.bak";
+        remove(bak.c_str());
+        if (!old.empty()) rename(old.c_str(), bak.c_str());
+        remove(final.c_str());
         if (rename(gJob.dest.c_str(), final.c_str()) != 0) {
+            if (!old.empty()) rename(bak.c_str(), old.c_str());
             remove(gJob.dest.c_str());
             app.showToast("Não foi possível salvar a imagem no cartão SD");
             return;
         }
+        for (const char* e : {".png", ".jpg", ".jpeg", ".webp"})
+            if (ext != e) remove((dir + "/" + stem + e).c_str());
+        remove(bak.c_str());
         if (gJob.logo) gLogos.drop(it.id);
         else if (gJob.hero) gWalls.invalidate(it.id, app.bgCur, app.bgPrev);
         else {
@@ -5376,10 +3592,6 @@ static void runAction(Action a, int arg) {
             app.controllersOpen = true;
             app.ctrlSel = 0;
             app.ctrlMsg.clear();
-            break;
-        case ACT_DISCORD:
-            app.menu.open = false;
-            openDiscord();
             break;
         case ACT_MII: {
             Result rc = miiLaShowMiiEdit(MiiSpecialKeyCode_Normal);
@@ -5737,7 +3949,7 @@ static void handleInput(u64 k) {
     bool a = k & HidNpadButton_A, b = k & HidNpadButton_B;
 
     if (app.locked) {
-        if (k) { app.locked = false; app.fade = 1.0f; gAudio.play(SFX_SELECT); }
+        if (k && app.lockHold <= 0) { app.locked = false; app.fade = 1.0f; gAudio.play(SFX_SELECT); }
         return;
     }
     if (k & HidNpadButton_Plus) {
@@ -5808,121 +4020,6 @@ static void handleInput(u64 k) {
                 app.ctrlMsg = found > 0 ? "Vibrando controles conectados..." : "Nenhum controle disponível para vibrar.";
             } else {
                 app.controllersOpen = false;
-            }
-        }
-        return;
-    }
-    if (app.discordOpen) {
-        if (gDiscord.accountsOpen) {
-            const int n = (int)gDiscord.accounts.size(), total = n + 3;  // contas + QR + token + sair
-            if (up && gDiscord.accountSel > 0) { gDiscord.accountSel--; gAudio.play(SFX_MOVE); }
-            if (dn && gDiscord.accountSel < total - 1) { gDiscord.accountSel++; gAudio.play(SFX_MOVE); }
-            if (b || (k & HidNpadButton_Y)) { gDiscord.accountsOpen = false; gAudio.play(SFX_BACK); }
-            else if (a && !gDiscord.clientBusy) {
-                const int sel = gDiscord.accountSel;
-                gAudio.play(SFX_SELECT);
-                gDiscord.accountsOpen = false;
-                if (sel < n) {
-                    const std::string tok = gDiscord.accounts[sel].token;
-                    gDiscord.stopAuth();
-                    gDiscord.guilds.clear();
-                    gDiscord.channels.clear();
-                    gDiscord.messages.clear();
-                    gDiscord.activeChanId.clear();
-                    gDiscord.col = 0;
-                    gDiscord.setToken(tok);
-                } else if (sel == n) {
-                    gDiscord.disconnect();  // a conta continua salva na lista
-                    gDiscord.startAuth();
-                } else if (sel == n + 1) {
-                    std::string tok;
-                    if (keyboard("Token do Discord", tok, 256)) gDiscord.setToken(tok);
-                } else {
-                    gDiscord.signOut();
-                }
-            }
-            return;
-        }
-        if (k & HidNpadButton_ZL) {
-            app.discordOpen = false;
-            gAudio.play(SFX_BACK);
-            return;
-        }
-        if (b) {  // volta um nivel; na primeira coluna, fecha
-            if (gDiscord.connected && gDiscord.col > 0) gDiscord.col--;
-            else app.discordOpen = false;
-            gAudio.play(SFX_BACK);
-            return;
-        }
-        if (!gDiscord.connected) {
-            if (k & HidNpadButton_Y) {
-                gDiscord.accountsOpen = true;
-                gDiscord.accountSel = 0;
-                gAudio.play(SFX_SELECT);
-            } else if (a) {
-                gDiscord.startAuth();
-                gAudio.play(SFX_SELECT);
-            }
-            return;
-        }
-        // Navegacao do cliente Discord completo (3 colunas: L/R ou D-Pad Esquerda/Direita)
-        if ((k & HidNpadButton_L) || left) { if (gDiscord.col > 0) { gDiscord.col--; gAudio.play(SFX_MOVE); } return; }
-        if ((k & HidNpadButton_R) || right) { if (gDiscord.col < 2) { gDiscord.col++; gAudio.play(SFX_MOVE); } return; }
-        if (k & HidNpadButton_Y) {
-            gDiscord.accountsOpen = true;
-            gDiscord.accountSel = 0;
-            gAudio.play(SFX_SELECT);
-            return;
-        }
-        if (k & HidNpadButton_X) {  // responder a mensagem destacada
-            const int idx = (int)gDiscord.messages.size() - 1 - gDiscord.chatScroll;
-            if (gDiscord.col == 2 && idx >= 0 && !gDiscord.activeChanId.empty() && !gDiscord.clientBusy) {
-                const std::string msgId = gDiscord.messages[idx].id;
-                const std::string guide = "Responder " + gDiscord.messages[idx].author;
-                std::string text;
-                if (keyboard(guide.c_str(), text, 220) && !text.empty()) {
-                    gDiscord.startApi(Discord::API_SEND, gDiscord.activeChanId, text, msgId);
-                    gDiscord.chatScroll = 0;
-                    gAudio.play(SFX_SELECT);
-                }
-            }
-            return;
-        }
-        if (gDiscord.col == 0) {
-            int ng = (int)gDiscord.guilds.size();
-            if (up && gDiscord.guildSel > 0) { gDiscord.guildSel--; gAudio.play(SFX_MOVE); }
-            if (dn && gDiscord.guildSel < ng - 1) { gDiscord.guildSel++; gAudio.play(SFX_MOVE); }
-            if (a && ng > 0 && !gDiscord.clientBusy) {
-                gDiscord.activeGuildId = gDiscord.guilds[gDiscord.guildSel].id;
-                gDiscord.chanSel = 0;
-                gDiscord.chatScroll = 0;
-                gDiscord.messages.clear();
-                gDiscord.startApi(Discord::API_CHANNELS, gDiscord.activeGuildId);
-                gDiscord.col = 1;
-                gAudio.play(SFX_SELECT);
-            }
-        } else if (gDiscord.col == 1) {
-            int nc = (int)gDiscord.channels.size();
-            if (up && gDiscord.chanSel > 0) { gDiscord.chanSel--; gAudio.play(SFX_MOVE); }
-            if (dn && gDiscord.chanSel < nc - 1) { gDiscord.chanSel++; gAudio.play(SFX_MOVE); }
-            if (a && nc > 0 && !gDiscord.clientBusy) {
-                gDiscord.activeChanId = gDiscord.channels[gDiscord.chanSel].id;
-                gDiscord.activeChanName = gDiscord.channels[gDiscord.chanSel].name;
-                gDiscord.chatScroll = 0;
-                gDiscord.startApi(Discord::API_MESSAGES, gDiscord.activeChanId);
-                gDiscord.col = 2;
-                gAudio.play(SFX_SELECT);
-            }
-        } else {
-            if (up && gDiscord.chatScroll < (int)gDiscord.messages.size() - 1) { gDiscord.chatScroll++; gAudio.play(SFX_MOVE); }
-            if (dn && gDiscord.chatScroll > 0) { gDiscord.chatScroll--; gAudio.play(SFX_MOVE); }
-            if (a && !gDiscord.activeChanId.empty() && !gDiscord.clientBusy) {
-                std::string text;
-                if (keyboard("Enviar mensagem", text, 220) && !text.empty()) {
-                    gDiscord.startApi(Discord::API_SEND, gDiscord.activeChanId, text);
-                    gDiscord.chatScroll = 0;
-                    gAudio.play(SFX_SELECT);
-                }
             }
         }
         return;
@@ -6043,11 +4140,6 @@ static void handleInput(u64 k) {
     }
 
     // ---- HOME ----
-    if (k & HidNpadButton_ZL) {
-        openDiscord();
-        gAudio.play(SFX_SELECT);
-        return;
-    }
     if (gTheme != 1 && (k & HidNpadButton_L) && app.tab > -1) { setTab(app.tab - 1); gAudio.play(SFX_TAB); return; }
     if (gTheme != 1 && (k & HidNpadButton_R) && app.tab < 2) { setTab(app.tab + 1); gAudio.play(SFX_TAB); return; }
     if (k & HidNpadButton_Y) {
@@ -6167,6 +4259,7 @@ static void update(float dt) {
     app.fade = std::max(0.0f, app.fade - dt * 1.8f);
     app.toastTime = std::max(0.0f, app.toastTime - dt);
     app.returnTime = std::max(0.0f, app.returnTime - dt);
+    app.lockHold = std::max(0.0f, app.lockHold - dt);
     app.profileAnim = approachf(app.profileAnim, (float)app.profileSel, 12, dt);
     app.gameAnim = approachf(app.gameAnim, (float)app.game, 14, dt);
     app.cardsAnim = approachf(app.cardsAnim, app.focus == FOCUS_CARDS ? 1.0f : 0.0f, 12, dt);
@@ -6248,7 +4341,6 @@ static void update(float dt) {
         }
     }
     pollJob();
-    gDiscord.poll(app.discordOpen);
     Item* g = current();
     if (g) app.selTime += dt;
     // Adia upload/descarte de texturas e leitura em SD enquanto o usuario rola rapido
@@ -6315,7 +4407,7 @@ static void drawHints(const std::vector<std::pair<u16, const char*>>& hints) {
     }
 }
 
-static const u16 GLYPH_A = 0xE0E0, GLYPH_B = 0xE0E1, GLYPH_X = 0xE0E2, GLYPH_Y = 0xE0E3, GLYPH_ZL = 0xE0E6;
+static const u16 GLYPH_A = 0xE0E0, GLYPH_B = 0xE0E1, GLYPH_X = 0xE0E2, GLYPH_Y = 0xE0E3;
 
 // ============================================================================
 //  Renderizacao: perfis
@@ -6661,7 +4753,7 @@ static void renderGrid() {
         lastGridName = ellipsize(current()->name, 26, true, 900);
     }
     drawText(lastGridName, SCREEN_W / 2, 620, 26, WHITE, 1, true);
-    drawHints({{GLYPH_A, "Abrir"}, {GLYPH_X, "Opções"}, {GLYPH_ZL, "Discord"}, {GLYPH_Y, "Voltar"}});
+    drawHints({{GLYPH_A, "Abrir"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Voltar"}});
 }
 
 static void renderTopPS4() {
@@ -6729,7 +4821,7 @@ static void renderClassic() {
         std::string pt = playTime(g);
         if (!pt.empty()) drawText(pt, tx, py + 138, 19, withAlpha(WHITE, in * 0.85f));
     }
-    drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_ZL, "Discord"}, {GLYPH_Y, "Grade"}});
+    drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Grade"}});
 }
 
 // Tempo total acumulado de todos os jogos instalados (em cache)
@@ -6842,8 +4934,7 @@ static void renderModernTop() {
         if (f) drawText(labels[i], cx, cy + 28.0f, 14, rgba(232, 246, 240, 245), 1, true, false);
     }
 
-    // Topo direito: Discord, Wi-Fi, Bateria % e Relogio
-    iconDiscord(1018, 46, gDiscord.connected ? rgba(114, 137, 255, 255) : rgba(220, 228, 236, 170));
+    // Topo direito
     iconWifi(1062, 46, rgba(232, 240, 246, 235));
     if (gPsmOk) drawText(format("%u%%", cachedBatteryPct()), 1140, 35, 19, WHITE, 2, false, false);
     drawText(clockText(), SCREEN_W - 44, 32, 23, WHITE, 2, true, false);
@@ -6904,13 +4995,13 @@ static void renderModern() {
         "Biblioteca de Jogos",
         "Personalizar Tema",
         "Atalhos & Homebrews",
-        "Controles & Discord"
+        "Controles"
     };
     const char* tileSubs[4] = {
         "Todos os títulos instalados",
         "Aparência e papel de parede",
         "Aplicativos e utilitários",
-        "Joy-Cons e chat integrado"
+        "Joy-Cons e vibração"
     };
     const SDL_Color tileCols[4] = {
         rgba(18, 52, 68, 208),
@@ -6934,7 +5025,7 @@ static void renderModern() {
         if (i == 0) iconLibraryGrid(ix, iy, ic);
         else if (i == 1) iconCube(ix, iy, ic);
         else if (i == 2) iconHomebrew(ix, iy, ic);
-        else iconDiscord(ix, iy, gDiscord.connected ? rgba(114, 137, 255, 255) : ic);
+        else iconSmallPad(ix, iy, ic);
         drawText(tileTitles[i], tr.x + 16.0f, tr.y + 52.0f, 19, WHITE, 0, true, false);
         drawText(tileSubs[i], tr.x + 16.0f, tr.y + 79.0f, 14, rgba(205, 220, 228, 210), 0, false, false);
     }
@@ -6959,7 +5050,7 @@ static void renderHome() {
     } else {
         renderCarousel();
         renderDetails();
-        drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_ZL, "Discord"}, {GLYPH_Y, "Grade"}});
+        drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Grade"}});
     }
     if (gIsQlaunch && gHasRunningApp && !app.grid) {
         float pulse = 0.65f + 0.35f * std::sin(gTime * 3.2f);
@@ -6981,22 +5072,6 @@ static void shade(int a) {
     SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(gRen, 0, 0, 0, (Uint8)clampf((float)a, 0, 255));
     SDL_RenderFillRect(gRen, nullptr);
-}
-
-static void renderDiscordAccounts() {
-    shade(200);
-    const int n = (int)gDiscord.accounts.size(), total = n + 3;
-    drawText("Contas do Discord", SCREEN_W / 2, 70, 30, WHITE, 1, true);
-    const int first = std::max(0, gDiscord.accountSel - 7);
-    for (int i = first; i < total && i < first + 8; i++) {
-        std::string label = i < n ? gDiscord.accounts[i].name + (gDiscord.accounts[i].token == gDiscord.token ? "  (atual)" : "")
-                          : i == n ? "Adicionar conta por QR Code"
-                          : i == n + 1 ? "Adicionar conta por token" : "Sair da conta atual";
-        SDL_FRect r = {340, 132.0f + (i - first) * 60.0f, 600, 50};
-        fillRounded(r, 12, i == gDiscord.accountSel ? rgba(88, 101, 242, 255) : rgba(255, 255, 255, 30));
-        drawText(ellipsize(label, 21, false, 550), r.x + 24, r.y + 13, 21, WHITE, 0, false, false);
-    }
-    drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_B, "Voltar"}});
 }
 
 static void renderPicker() {
@@ -7050,7 +5125,6 @@ static void renderOverlays() {
         drawText(format("%d / %d", app.albumPos + 1, (int)app.album.size()), 40, 678, 18, WHITE);
         drawHints({{GLYPH_B, "Voltar"}});
     }
-    if (app.discordOpen && gDiscord.accountsOpen) renderDiscordAccounts();
     if (app.picker) renderPicker();
     if (gJob.busy()) {
         shade(150);
@@ -7152,7 +5226,6 @@ static void renderOverlays() {
                 case ACT_CONTROLLERS: case ACT_VIBRATION: iconSmallPad(ix, iy, c); break;
                 case ACT_NET: case ACT_SET_NET: case ACT_AIRPLANE: case ACT_WIFI_MANUAL: case ACT_WIFI_APPLET: iconWifi(ix, iy, c); break;
                 case ACT_SET_BT: case ACT_BT_TOGGLE: case ACT_BT_PROBE: iconBluetooth(ix, iy, c); break;
-                case ACT_DISCORD: iconDiscord(ix, iy, c); break;
                 case ACT_MII: case ACT_NEWUSER: case ACT_PROFILES: case ACT_SET_USERS: case ACT_USER_DETAIL: case ACT_USER_USE: case ACT_USER_NICK: case ACT_USER_ICON: iconUserBadge(ix, iy, c); break;
                 case ACT_POWER: case ACT_EXIT: case ACT_SET_SYS: case ACT_SLEEP: case ACT_REBOOT_ASK: case ACT_PAYLOAD_ASK: case ACT_SHUTDOWN_ASK: case ACT_QHOME_ASK: iconPower(ix, iy, c); break;
                 case ACT_KEY: iconKey(ix, iy, c); break;
@@ -7292,143 +5365,6 @@ static void renderOverlays() {
         }
         drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_B, "Voltar"}});
     }
-    if (app.discordOpen) {
-        shade(225);
-        if (!gDiscord.connected) {
-            // Tela de login por QR Code real (Remote Auth v2)
-            SDL_FRect card = {170, 88, 940, 540};
-            fillRounded(card, 22, rgba(24, 26, 38, 252));
-            strokeRounded(card, 22, 1.5f, rgba(88, 101, 242, 170));
-            iconDiscord(card.x + 56, card.y + 52, rgba(88, 101, 242, 255));
-            drawText("Conectar Discord", card.x + 86, card.y + 34, 30, WHITE, 0, true, false);
-            drawText("Escaneie o QR Code no aplicativo do Discord no celular para entrar aqui",
-                     card.x + 86, card.y + 72, 17, rgba(190, 198, 222, 225), 0, false, false);
-
-            if (gDiscord.hasQr) {
-                drawQr(gDiscord.qr, card.x + 52, card.y + 128, 300);
-            } else {
-                fillRounded({card.x + 52, card.y + 128, 300, 300}, 12, rgba(255, 255, 255, 18));
-                float a = gTime * 4.5f;
-                for (int i = 0; i < 8; i++) {
-                    float ang = a + i * PI_F / 4.0f;
-                    fillCircle(card.x + 202 + std::cos(ang) * 26, card.y + 278 + std::sin(ang) * 26,
-                               3.5f, rgba(114, 137, 218, 80 + i * 22));
-                }
-                drawText(gDiscord.authRunning ? "Gerando QR..." : "Pressione A",
-                         card.x + 202, card.y + 332, 17, rgba(220, 226, 245, 230), 1, false, false);
-            }
-
-            float rx = card.x + 394, rw = 498;
-            fillRounded({rx, card.y + 132, rw, 140}, 14, rgba(255, 255, 255, 12));
-            SDL_Color dotCol = gDiscord.authRunning ? rgba(88, 101, 242, 255) : rgba(250, 168, 26, 255);
-            fillCircle(rx + 28, card.y + 168, 7, dotCol);
-            drawText("Login por QR Code (Remote Auth v2)", rx + 46, card.y + 156, 20, WHITE, 0, true, false);
-            {
-                const int maxW = (int)rw - 48;
-                const std::string& st = gDiscord.status;
-                if (textWidth(st, 17) <= maxW) {
-                    drawText(st, rx + 24, card.y + 196, 17, rgba(215, 222, 242, 240), 0, false, false);
-                } else {
-                    size_t split = st.size() / 2;
-                    while (split > 0 && st[split] != ' ') split--;
-                    if (split == 0) split = std::min<size_t>(44, st.size());
-                    std::string l1 = st.substr(0, split);
-                    std::string l2 = st.substr(split + (split < st.size() && st[split] == ' ' ? 1 : 0));
-                    drawText(ellipsize(l1, 17, false, maxW), rx + 24, card.y + 192, 17, rgba(215, 222, 242, 240), 0, false, false);
-                    drawText(ellipsize(l2, 17, false, maxW), rx + 24, card.y + 220, 17, rgba(215, 222, 242, 240), 0, false, false);
-                }
-            }
-
-            drawText("1. Abra o Discord no seu celular", rx, card.y + 298, 18, rgba(220, 226, 242, 235), 0, false, false);
-            drawText("2. Perfil > Configurações > Ler código QR", rx, card.y + 330, 18, rgba(220, 226, 242, 235), 0, false, false);
-            drawText("3. Confirme o login para usar o Discord no Switch", rx, card.y + 362, 18, rgba(220, 226, 242, 235), 0, false, false);
-            drawText("Opcional: Y abre as contas salvas e o login por token.", rx, card.y + 404, 16, rgba(168, 178, 205, 220), 0, false, false);
-            drawHints({{GLYPH_A, "Novo QR"}, {GLYPH_Y, "Contas / token"}, {GLYPH_B, "Fechar"}});
-        } else {
-            // Cliente Discord completo dentro do Switch (3 colunas com destaque claro e word-wrap)
-            SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_NONE);
-            SDL_SetRenderDrawColor(gRen, 30, 31, 34, 255);
-            SDL_RenderFillRect(gRen, nullptr);
-            SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_BLEND);
-
-            const SDL_Color colAccent = rgba(88, 101, 242, 255);
-            // Coluna 0: Servidores / DMs
-            fillRounded({0, 0, 246, SCREEN_H}, 0.5f, gDiscord.col == 0 ? rgba(36, 38, 44, 255) : rgba(28, 29, 32, 255));
-            if (gDiscord.col == 0) fillRounded({0, 0, 246, 4}, 0.5f, colAccent);
-            iconDiscord(32, 34, colAccent);
-            drawText(ellipsize(gDiscord.username, 20, true, 180), 56, 22, 20, gDiscord.col == 0 ? WHITE : rgba(200, 206, 218, 220), 0, true, false);
-            hLine(12, 234, 62, 1.0f, rgba(255, 255, 255, 26));
-            int ng = (int)gDiscord.guilds.size();
-            int gFirst = std::max(0, gDiscord.guildSel - 8);
-            for (int i = gFirst; i < ng && i < gFirst + 12; i++) {
-                float ry = 74.0f + (i - gFirst) * 46.0f;
-                bool sel = (i == gDiscord.guildSel);
-                if (sel) {
-                    fillRounded({10, ry, 226, 40}, 8, gDiscord.col == 0 ? rgba(88, 101, 242, 238) : rgba(255, 255, 255, 28));
-                }
-                drawText(ellipsize(gDiscord.guilds[i].name, 17, sel, 202), 22, ry + 10, 17, sel ? WHITE : rgba(200, 205, 215, 235), 0, sel, false);
-            }
-            if (gDiscord.col == 0) strokeRounded({2, 2, 242, SCREEN_H - 4}, 4.0f, 2.0f, withAlpha(colAccent, 0.85f));
-
-            // Coluna 1: Canais / DMs
-            fillRounded({246, 0, 274, SCREEN_H}, 0.5f, gDiscord.col == 1 ? rgba(48, 51, 58, 255) : rgba(41, 43, 47, 255));
-            if (gDiscord.col == 1) fillRounded({246, 0, 274, 4}, 0.5f, colAccent);
-            drawText(gDiscord.guildSel == 0 ? "Conversas (DMs)" : "Canais de texto", 264, 22, 19,
-                     gDiscord.col == 1 ? WHITE : rgba(208, 212, 222, 225), 0, true, false);
-            hLine(258, 508, 62, 1.0f, rgba(255, 255, 255, 26));
-            int nc = (int)gDiscord.channels.size();
-            int cFirst = std::max(0, gDiscord.chanSel - 9);
-            for (int i = cFirst; i < nc && i < cFirst + 12; i++) {
-                float ry = 74.0f + (i - cFirst) * 46.0f;
-                bool sel = (i == gDiscord.chanSel);
-                if (sel) {
-                    fillRounded({256, ry, 254, 40}, 8, gDiscord.col == 1 ? rgba(88, 101, 242, 238) : rgba(255, 255, 255, 28));
-                }
-                drawText(ellipsize(gDiscord.channels[i].name, 17, sel, 232), 268, ry + 10, 17, sel ? WHITE : rgba(196, 200, 210, 235), 0, sel, false);
-            }
-            if (gDiscord.col == 1) strokeRounded({248, 2, 270, SCREEN_H - 4}, 4.0f, 2.0f, withAlpha(colAccent, 0.85f));
-
-            // Coluna 2: Mensagens com quebra de linha (word-wrap) + composer
-            fillRounded({520, 0, 760, SCREEN_H}, 0.5f, gDiscord.col == 2 ? rgba(54, 57, 64, 255) : rgba(47, 49, 54, 255));
-            if (gDiscord.col == 2) fillRounded({520, 0, 760, 4}, 0.5f, colAccent);
-            drawText(ellipsize(gDiscord.activeChanName, 21, true, 390), 542, 20, 21, WHITE, 0, true, false);
-            drawText("L/R ou ←/→: colunas  |  ZL: fechar", 1140, 25, 14, rgba(182, 188, 202, 225), 2, false, false);
-            hLine(520, SCREEN_W, 62, 1.0f, rgba(255, 255, 255, 24));
-
-            float my = 586.0f;
-            int nm = (int)gDiscord.messages.size();
-            int endIdx = std::max(0, nm - gDiscord.chatScroll);
-            for (int i = endIdx - 1; i >= 0 && my > 76.0f; i--) {
-                const DiscMsg& dm = gDiscord.messages[i];
-                // marca a mensagem que o botao X responde
-                if (gDiscord.col == 2 && i == endIdx - 1) drawText("◄ X: responder", 1252, 48, 14, rgba(160, 180, 255, 230), 2, false, false);
-                std::vector<std::string> lines = wrapTextLines(dm.content, 17, false, 704);
-                for (int li = (int)lines.size() - 1; li >= 0 && my > 72.0f; li--) {
-                    my -= 22.0f;
-                    drawText(lines[li], 544, my, 17, rgba(232, 236, 242, 248), 0, false, false);
-                }
-                if (my > 72.0f) {
-                    my -= 22.0f;
-                    drawText(dm.author + (dm.time.empty() ? "" : "  " + dm.time), 544, my, 15, rgba(145, 165, 255, 245), 0, true, false);
-                }
-                my -= 10.0f;
-            }
-            if (nm == 0) {
-                drawText(gDiscord.clientBusy ? "Carregando mensagens..." : "Sem mensagens neste canal.", 900, 320, 19, rgba(180, 185, 198, 220), 1, false, false);
-            } else if (gDiscord.chatScroll > 0) {
-                drawText(format("↑ Rolando histórico (%d acima) — ↓ para recentes", gDiscord.chatScroll), 900, 74, 14, rgba(160, 180, 255, 225), 1, false, false);
-            }
-            if (gDiscord.col == 2) strokeRounded({522, 2, 756, SCREEN_H - 4}, 4.0f, 2.0f, withAlpha(colAccent, 0.85f));
-
-            // Caixa de envio
-            SDL_FRect inp = {540, 606, 720, 48};
-            fillRounded(inp, 10, rgba(60, 63, 70, 255));
-            if (gDiscord.col == 2) strokeRounded(inp, 10, 2.0f, colAccent);
-            drawText(gDiscord.col == 2 ? "Pressione A para escrever uma mensagem..." : "Mova para o chat (→ / R) para responder", 560, 619, 17, rgba(182, 188, 202, 235), 0, false, false);
-
-            drawHints({{GLYPH_A, gDiscord.col == 2 ? "Enviar" : "Abrir"}, {GLYPH_X, "Responder"}, {GLYPH_Y, "Contas"}, {GLYPH_B, "Voltar"}});
-        }
-    }
     if (app.toastTime > 0) {
         float a = clampf(app.toastTime * 2, 0, 1);
         float w = textWidth(app.toast, 20) + 48.0f;
@@ -7454,6 +5390,9 @@ static void renderOverlays() {
             }
         }
     }
+    // Ultimo quadro antes do jogo deve ser preto puro (sem arte no logo do Switch).
+    if (app.launchTime > LAUNCH_SECONDS - 0.7f)
+        shade((int)(255 * clampf((app.launchTime - (LAUNCH_SECONDS - 0.7f)) / 0.45f, 0, 1)));
     // Volta do jogo: a arte encolhe e revela o launcher.
     if (app.returnTime > 0) {
         const float a = clampf(app.returnTime / 0.8f, 0, 1);
@@ -7728,7 +5667,6 @@ int main(int argc, char** argv) {
         } else {
             enableLauncherAudio();
         }
-        // Do not load stored Discord credentials in the test build.
 
         app.locked = false;
         bootLog("Input");
@@ -7742,7 +5680,21 @@ int main(int argc, char** argv) {
         bool logosStarted = false, wallsStarted = false;
         bootLog("Ready");
         bool wasInGame = false;
+        // O RTC continua contando no repouso: um salto grande indica que o console dormiu.
+        u64 rtcLast = 0;
+        timeGetCurrentTime(TimeType_Default, &rtcLast);
         while (app.running && pumpEvents()) {
+            u64 rtcNow = rtcLast;
+            if (R_SUCCEEDED(timeGetCurrentTime(TimeType_Default, &rtcNow))) {
+                if (rtcNow >= rtcLast + 4 && !(gHasRunningApp && gGameInFront)) {
+                    app.locked = true;
+                    app.lockHold = 0.7f;
+                    app.fade = 1.0f;
+                    gSleepRequested = false;
+                    if (gIsQlaunch) gQlaunchNeedForeground = true;
+                }
+                rtcLast = rtcNow;
+            }
             if (gIsQlaunch && gQlaunchNeedForeground) {
                 gQlaunchNeedForeground = false;
                 gGameInFront = false;
@@ -7769,6 +5721,8 @@ int main(int argc, char** argv) {
 
             gInput.update(dt);
             handleInput(gInput.down);
+            // Teclado e applets bloqueiam aqui; isso nao e repouso.
+            if (gInput.down) timeGetCurrentTime(TimeType_Default, &rtcLast);
             if (!app.running) break;
             const bool menu = gIsQlaunch && !app.locked && app.screen == SCR_HOME;
             if (menu && !menuFrames) heapAvailable("Before menu");
@@ -7839,7 +5793,6 @@ int main(int argc, char** argv) {
     showAlbum(-1);
     gLogos.shutdown();
     gWalls.shutdown();
-    gDiscord.shutdown();
     gAudio.shutdown();
     for (auto& g : gItems) {
         if (g.icon) SDL_DestroyTexture(g.icon);
