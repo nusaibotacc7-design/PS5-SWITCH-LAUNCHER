@@ -1435,7 +1435,10 @@ struct Wallpapers {
     // protegidos por mtx
     u64 wanted = 0;
     bool wantedForce = false;
-    std::vector<std::pair<u64, SDL_Surface*>> done;
+    u32 globalGen = 0;
+    std::map<u64, u32> itemGen;
+    struct DoneEntry { u64 id; u32 gen; u32 gGen; SDL_Surface* surf; };
+    std::vector<DoneEntry> done;
 
     // somente thread principal
     std::map<u64, SDL_Texture*> textures;
@@ -1443,6 +1446,23 @@ struct Wallpapers {
     std::vector<u64> order;
     std::map<u64, u32> failedAt;
     u64 pending = 0;
+    u32 pendingGen = 0;
+    u32 pendingGlobal = 0;
+
+    u32 genOf(u64 id) const {
+        auto it = itemGen.find(id);
+        return it == itemGen.end() ? 0 : it->second;
+    }
+
+    bool isFailed(u64 id) {
+        auto it = failedAt.find(id);
+        if (it == failedAt.end()) return false;
+        if (SDL_GetTicks() - it->second >= 8000) {
+            failedAt.erase(it);
+            return false;
+        }
+        return true;
+    }
 
     static size_t writeCb(void* ptr, size_t s, size_t n, void* f) { return fwrite(ptr, s, n, (FILE*)f); }
     static int progressCb(void* self, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
@@ -1508,24 +1528,34 @@ struct Wallpapers {
         if (!conv) return nullptr;
         // Recorta o centro em 16:9 (o que aparece na tela) e limita a 1280x720.
         SDL_Rect crop = {0, 0, conv->w, conv->h};
-        if (conv->w * 9 > conv->h * 16) {
-            crop.w = conv->h * 16 / 9;
-            crop.x = (conv->w - crop.w) / 2;
+        if ((long long)conv->w * 9 > (long long)conv->h * 16) {
+            crop.w = std::max(1, (int)((long long)conv->h * 16 / 9));
+            crop.x = std::max(0, (conv->w - crop.w) / 2);
         } else {
-            crop.h = conv->w * 9 / 16;
-            crop.y = (conv->h - crop.h) / 2;
+            crop.h = std::max(1, (int)((long long)conv->w * 9 / 16));
+            crop.y = std::max(0, (conv->h - crop.h) / 2);
         }
-        const int outW = std::min(crop.w, SCREEN_W), outH = std::min(crop.h, SCREEN_H);
-        if (outW == conv->w && outH == conv->h) return conv;
+        if (crop.x + crop.w > conv->w) crop.w = conv->w - crop.x;
+        if (crop.y + crop.h > conv->h) crop.h = conv->h - crop.y;
+        const int outW = std::max(1, std::min(crop.w, SCREEN_W));
+        const int outH = std::max(1, std::min(crop.h, SCREEN_H));
+        if (crop.x == 0 && crop.y == 0 && outW == conv->w && outH == conv->h) return conv;
         SDL_Surface* out = SDL_CreateRGBSurfaceWithFormat(0, outW, outH, 32, SDL_PIXELFORMAT_RGBA32);
         if (!out) {
-            if (!gIsQlaunch) return conv;
+            // Se nao houver memoria para o crop, aproveita a superficie ja carregada (evita fundo preto/borrado).
+            if (!gIsQlaunch || (conv->w <= 1920 && conv->h <= 1080)) return conv;
             SDL_FreeSurface(conv);
             return nullptr;
         }
         SDL_SetSurfaceBlendMode(conv, SDL_BLENDMODE_NONE);
-        SDL_SoftStretchLinear(conv, &crop, out, nullptr);
+        SDL_SetSurfaceBlendMode(out, SDL_BLENDMODE_NONE);
+        int rc = SDL_SoftStretchLinear(conv, &crop, out, nullptr);
+        if (rc != 0) rc = SDL_BlitScaled(conv, &crop, out, nullptr);
         SDL_FreeSurface(conv);
+        if (rc != 0) {
+            SDL_FreeSurface(out);
+            return nullptr;
+        }
         return out;
     }
 
@@ -1535,6 +1565,7 @@ struct Wallpapers {
         if (!local.empty()) {
             SDL_Surface* s = loadScaled(local);
             if (s) return s;
+            return nullptr;  // nao troca imagem escolhida pelo usuario por cache antigo
         }
         std::string cache = std::string(CACHE_DIR "/") + hex + "_bg.jpg";
         if (!force && fileExists(cache)) {
@@ -1558,12 +1589,18 @@ struct Wallpapers {
             while (!w->wanted && !SDL_AtomicGet(&w->quit)) SDL_CondWait(w->cond, w->mtx);
             u64 id = w->wanted;
             bool force = w->wantedForce;
+            u32 gen = w->genOf(id);
+            u32 gGen = w->globalGen;
             w->wanted = 0;
             SDL_UnlockMutex(w->mtx);
             if (SDL_AtomicGet(&w->quit)) break;
             SDL_Surface* s = w->resolve(id, force);
             SDL_LockMutex(w->mtx);
-            w->done.push_back(std::make_pair(id, s));
+            if (gen == w->genOf(id) && gGen == w->globalGen && !SDL_AtomicGet(&w->quit)) {
+                w->done.push_back({id, gen, gGen, s});
+            } else if (s) {
+                SDL_FreeSurface(s);
+            }
             SDL_UnlockMutex(w->mtx);
         }
         return 0;
@@ -1579,14 +1616,16 @@ struct Wallpapers {
     }
 
     void request(u64 id, bool force = false) {
-        if (!gAllowHomeArtwork || !thread) return;
+        if (!gAllowHomeArtwork || !thread || !mtx) return;
+        if (force) failedAt.erase(id);
         if (!force) {
             if (textures.count(id) || pending == id) return;
-            auto it = failedAt.find(id);
-            if (it != failedAt.end() && SDL_GetTicks() - it->second < 60000) return;
+            if (isFailed(id)) return;
         }
-        pending = id;
         SDL_LockMutex(mtx);
+        pending = id;
+        pendingGen = genOf(id);
+        pendingGlobal = globalGen;
         wanted = id;
         wantedForce = force;
         SDL_CondSignal(cond);
@@ -1594,48 +1633,63 @@ struct Wallpapers {
     }
 
     // Converte no maximo 1 wallpaper por frame (evita engasgos ao passar jogos rapido)
-    void poll(SDL_Texture*& cur, SDL_Texture*& prev) {
+    void poll(SDL_Texture*& cur, SDL_Texture*& prev, u64 curId = 0) {
         if (!mtx) return;
-        std::pair<u64, SDL_Surface*> r = {0, nullptr};
+        DoneEntry r = {0, 0, 0, nullptr};
         bool has = false;
         SDL_LockMutex(mtx);
         if (!done.empty()) {
-            r = done.back();
-            done.pop_back();
-            // descarta resultados antigos que ficaram para tras
-            while (!done.empty()) {
-                auto oldRes = done.back();
-                done.pop_back();
-                if (oldRes.second) SDL_FreeSurface(oldRes.second);
-                if (pending == oldRes.first) pending = 0;
+            // Prefere o resultado mais recente para curId se houver; descarta obsoletos
+            int pick = (int)done.size() - 1;
+            if (curId) {
+                for (int i = (int)done.size() - 1; i >= 0; i--) {
+                    if (done[i].id == curId && done[i].gen == genOf(done[i].id) && done[i].gGen == globalGen) {
+                        pick = i;
+                        break;
+                    }
+                }
             }
-            has = true;
+            r = done[pick];
+            const bool validGen = (r.gen == genOf(r.id) && r.gGen == globalGen);
+            for (int i = 0; i < (int)done.size(); i++) {
+                if (i == pick) continue;
+                if (done[i].surf) SDL_FreeSurface(done[i].surf);
+                if (pending == done[i].id && pendingGen == done[i].gen && pendingGlobal == done[i].gGen)
+                    pending = 0;
+            }
+            done.clear();
+            if (validGen) has = true;
+            else if (r.surf) { SDL_FreeSurface(r.surf); r.surf = nullptr; }
         }
         SDL_UnlockMutex(mtx);
         if (!has) return;
-        if (pending == r.first) pending = 0;
-        if (!r.second) {
-            failedAt[r.first] = SDL_GetTicks();
+        if (pending == r.id && pendingGen == r.gen && pendingGlobal == r.gGen) pending = 0;
+        if (!r.surf) {
+            failedAt[r.id] = SDL_GetTicks();
             return;
         }
-        int sw = r.second->w, sh = r.second->h;
-        SDL_Texture* t = textureFromSurface(r.second);
-        SDL_FreeSurface(r.second);
-        if (!t) return;
-        auto old = textures.find(r.first);
+        int sw = r.surf->w, sh = r.surf->h;
+        SDL_Texture* t = textureFromSurface(r.surf);
+        SDL_FreeSurface(r.surf);
+        if (!t) {
+            failedAt[r.id] = SDL_GetTicks();
+            return;
+        }
+        failedAt.erase(r.id);
+        auto old = textures.find(r.id);
         if (old != textures.end()) {
-            if (cur == old->second) cur = nullptr;
-            if (prev == old->second) prev = nullptr;
+            if (cur == old->second) cur = t;
+            if (prev == old->second) prev = t;
             dims.erase(old->second);
             SDL_DestroyTexture(old->second);
-            order.erase(std::remove(order.begin(), order.end(), r.first), order.end());
+            order.erase(std::remove(order.begin(), order.end(), r.id), order.end());
         }
-        textures[r.first] = t;
+        textures[r.id] = t;
         dims[t] = {sw, sh};
-        order.push_back(r.first);
+        order.push_back(r.id);
         for (size_t i = 0; order.size() > (gIsQlaunch ? 3u : 6u) && i < order.size();) {
             SDL_Texture* v = textures[order[i]];
-            if (v == cur || v == prev) {
+            if (v == cur || v == prev || (curId && order[i] == curId)) {
                 i++;
                 continue;
             }
@@ -1647,6 +1701,20 @@ struct Wallpapers {
     }
 
     void invalidate(u64 id, SDL_Texture*& cur, SDL_Texture*& prev) {
+        if (mtx) {
+            SDL_LockMutex(mtx);
+            itemGen[id]++;
+            if (wanted == id) wanted = 0;
+            for (auto it = done.begin(); it != done.end();) {
+                if (it->id == id) {
+                    if (it->surf) SDL_FreeSurface(it->surf);
+                    it = done.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            SDL_UnlockMutex(mtx);
+        }
         failedAt.erase(id);
         if (pending == id) pending = 0;
         auto it = textures.find(id);
@@ -1660,6 +1728,15 @@ struct Wallpapers {
     }
 
     void clearMemory(SDL_Texture*& cur, SDL_Texture*& prev) {
+        if (mtx) {
+            SDL_LockMutex(mtx);
+            globalGen++;
+            wanted = 0;
+            for (auto& d : done)
+                if (d.surf) SDL_FreeSurface(d.surf);
+            done.clear();
+            SDL_UnlockMutex(mtx);
+        }
         for (auto& t : textures) {
             if (cur == t.second) cur = nullptr;
             if (prev == t.second) prev = nullptr;
@@ -1694,7 +1771,7 @@ struct Wallpapers {
             thread.join();
         }
         for (auto& r : done)
-            if (r.second) SDL_FreeSurface(r.second);
+            if (r.surf) SDL_FreeSurface(r.surf);
         for (auto& t : textures) SDL_DestroyTexture(t.second);
         if (cond) SDL_DestroyCond(cond);
         if (mtx) SDL_DestroyMutex(mtx);
@@ -2255,7 +2332,11 @@ struct Job {
         ext = detectImageExt(img.data(), img.size());
         if (ext.empty()) { error = "Formato de imagem não suportado"; return; }
         SDL_Surface* test = loadSurfaceFromMem(img.data(), img.size());
-        if (!test) { error = "Formato de imagem não suportado"; return; }
+        if (!test || test->w < 16 || test->h < 16) {
+            if (test) SDL_FreeSurface(test);
+            error = "Formato de imagem não suportado";
+            return;
+        }
         SDL_FreeSurface(test);
         FILE* f = fopen(dest.c_str(), "wb");
         if (!f) { error = "Não foi possível salvar no cartão SD"; return; }
@@ -3488,7 +3569,11 @@ static void pollJob() {
             if (ext != e) remove((dir + "/" + stem + e).c_str());
         remove(bak.c_str());
         if (gJob.logo) gLogos.drop(it.id);
-        else if (gJob.hero) gWalls.invalidate(it.id, app.bgCur, app.bgPrev);
+        else if (gJob.hero) {
+            remove((std::string(CACHE_DIR "/") + titleHex(it.id) + "_bg.jpg").c_str());
+            gWalls.invalidate(it.id, app.bgCur, app.bgPrev);
+            gWalls.request(it.id, true);
+        }
         else {
             if (app.bgCur == it.blur) app.bgCur = nullptr;
             if (app.bgPrev == it.blur) app.bgPrev = nullptr;
@@ -4471,14 +4556,21 @@ static void update(float dt) {
             }
         }
     }
-    if (gAllowHomeArtwork && app.selTime >= 0.20f) gWalls.poll(app.bgCur, app.bgPrev);
+    if (gAllowHomeArtwork && (app.selTime >= 0.14f || !app.bgCur))
+        gWalls.poll(app.bgCur, app.bgPrev, g ? g->id : 0);
     SDL_Texture* want = nullptr;
     if (g) {
-        // espera a selecao estabilizar antes de buscar
-        if (app.screen == SCR_HOME && gTheme != 1 && app.selTime > 0.35f) gWalls.request(g->id);
+        // espera a selecao estabilizar antes de buscar (ou recarrega rapido quando nao ha fundo)
+        if (app.screen == SCR_HOME && gTheme != 1 &&
+            (app.selTime > 0.35f || (!gWalls.get(g->id) && gWalls.pending != g->id && app.selTime > 0.12f)))
+            gWalls.request(g->id);
         want = gWalls.get(g->id);
-        // mantem o fundo anterior enquanto o novo carrega (evita pisca e duplo fade pesado)
-        if (!want) want = (app.bgCur && app.selTime < 0.70f && !gWalls.failedAt.count(g->id)) ? app.bgCur : g->blur;
+        if (!want) {
+            const bool loadingThis = (gWalls.pending == g->id) && !gWalls.isFailed(g->id);
+            if (loadingThis) want = app.bgCur;  // nao borra o fundo enquanto o wallpaper real carrega
+            else if (app.bgCur && app.selTime < 0.70f && !gWalls.isFailed(g->id)) want = app.bgCur;
+            else want = g->blur;
+        }
     }
     if (want != app.bgCur) {
         app.bgPrev = app.bgCur;
@@ -5635,32 +5727,48 @@ static void renderLock() {
         iconSmallPad(SCREEN_W / 2.0f - 235.0f, 613.0f, rgba(255, 255, 255, pa));
         drawText("Pressione qualquer botão para continuar", SCREEN_W / 2.0f + 12.0f, 600.0f, 22, rgba(255, 255, 255, pa), 1, false, true);
     } else {
-        // PS5 e Switch: feixe, ondas, particulas e um par de Joy-Con no centro.
+        // Tela de despertar estilo PS5 (so aparece ao acordar do repouso) com o simbolo oficial do Nintendo Switch
         drawAtmosphere();
-        drawParticles(1.0f);
-        drawText(clockText(), SCREEN_W - 48, 34, 26, WHITE, 2);
-        drawText("Pressione qualquer botão no seu controle.", SCREEN_W / 2, 150, 24, WHITE, 1);
-        const float cx = SCREEN_W / 2.0f, cy = 396.0f;
-        glow(cx, cy, 340, 340, rgba(200, 215, 255, (int)(45 + 45 * pulse)));
-        strokeCircle(cx, cy, 100 + 3 * pulse, 2.5f, rgba(255, 255, 255, 220));
-        const SDL_Color ink = rgba(22, 28, 52, 255);
-        // Joy-Con esquerdo: analogico em cima, direcionais embaixo, botao -
-        fillRounded({cx - 50, cy - 62, 44, 124}, 20, WHITE);
-        fillCircle(cx - 28, cy - 28, 11, ink);
-        for (int i = 0; i < 4; i++) {
-            const float dx[4] = {0, 0, -10, 10}, dy[4] = {-10, 10, 0, 0};
-            fillCircle(cx - 28 + dx[i], cy + 18 + dy[i], 4.5f, ink);
+        drawParticles(0.95f);
+
+        // Barra superior minimalista
+        iconJoyConMini(50.0f, 44.0f, 0.95f, rgba(235, 240, 252, 215));
+        drawText("Nintendo Switch", 72.0f, 33.0f, 18, rgba(230, 236, 250, 215), 0, false, false);
+        if (gPsmOk) drawText(format("%u%%", cachedBatteryPct()), SCREEN_W - 132.0f, 33.0f, 18, rgba(225, 232, 248, 210), 2, false, false);
+        drawText(clockText(), SCREEN_W - 48.0f, 30.0f, 24, WHITE, 2, false, false);
+
+        // Anel central estilo PS5 com onda expansiva suave e icone Switch (par de Joy-Cons simetricos)
+        const float cx = SCREEN_W / 2.0f, cy = 342.0f;
+        float ripple = std::fmod(gTime * 0.42f, 1.0f);
+        strokeCircle(cx, cy, 102.0f + ripple * 54.0f, 1.8f, rgba(200, 220, 255, (int)((1.0f - ripple) * 90.0f)));
+        glow(cx, cy, 380, 380, rgba(190, 212, 255, (int)(38 + 38 * pulse)));
+        fillCircle(cx, cy, 102.0f, rgba(14, 18, 32, 130));
+        strokeCircle(cx, cy, 102.0f + 2.5f * pulse, 2.4f, rgba(255, 255, 255, (int)(195 + 55 * pulse)));
+
+        // Simbolo Nintendo Switch central: metade esquerda vazada com analogico em cima, direita preenchida com analogico embaixo
+        const SDL_Color bgInk = rgba(14, 18, 32, 255);
+        strokeRounded({cx - 50.0f, cy - 54.0f, 44.0f, 108.0f}, 18.0f, 7.5f, WHITE);
+        fillCircle(cx - 28.0f, cy - 22.0f, 9.0f, WHITE);
+        fillRounded({cx + 6.0f, cy - 54.0f, 44.0f, 108.0f}, 18.0f, WHITE);
+        fillCircle(cx + 28.0f, cy + 16.0f, 9.5f, bgInk);
+
+        // Mensagem principal estilo PS5 logo abaixo do simbolo
+        int ta = (int)(205 + 50 * pulse);
+        drawText("Pressione qualquer botão no seu controle.", SCREEN_W / 2.0f, 492.0f, 24, rgba(255, 255, 255, ta), 1, true);
+        drawText("Modo de repouso encerrado", SCREEN_W / 2.0f, 528.0f, 16, rgba(205, 214, 236, 185), 1, false, false);
+
+        // Capsula discreta com o perfil ativo na base
+        if (prof) {
+            std::string pname = ellipsize(prof->name, 17, false, 240);
+            float pw = textWidth(pname, 17, false) + 64.0f;
+            SDL_FRect pill = {cx - pw * 0.5f, 586.0f, pw, 42.0f};
+            fillRounded(pill, 21.0f, rgba(20, 24, 38, 175));
+            strokeRounded(pill, 21.0f, 1.0f, rgba(255, 255, 255, 42));
+            drawAvatar(*prof, pill.x + 21.0f, pill.y + 21.0f, 14.5f, 1.0f);
+            fillCircle(pill.x + 31.0f, pill.y + 31.0f, 5.0f, rgba(12, 16, 26, 255));
+            fillCircle(pill.x + 31.0f, pill.y + 31.0f, 3.6f, rgba(64, 224, 120, 255));
+            drawText(pname, pill.x + 44.0f, pill.y + 11.0f, 17, rgba(242, 246, 255, 235), 0, false, false);
         }
-        line(cx - 22, cy - 50, cx - 12, cy - 50, 3, ink);
-        // Joy-Con direito: botoes em cima, analogico embaixo, botao +
-        fillRounded({cx + 6, cy - 62, 44, 124}, 20, WHITE);
-        for (int i = 0; i < 4; i++) {
-            const float dx[4] = {0, 0, -10, 10}, dy[4] = {-10, 10, 0, 0};
-            fillCircle(cx + 28 + dx[i], cy - 28 + dy[i], 4.5f, ink);
-        }
-        fillCircle(cx + 28, cy + 18, 11, ink);
-        line(cx + 13, cy - 50, cx + 23, cy - 50, 3, ink);
-        line(cx + 18, cy - 55, cx + 18, cy - 45, 3, ink);
     }
     if (app.fade > 0) shade((int)(app.fade * app.fade * 255));
 }
