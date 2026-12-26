@@ -17,6 +17,8 @@ void update(Items& items, const std::vector<int>& view, int selected, bool grid,
     auto mark = [&](int pos) {
         auto& item = items[view[pos]];
         item.coverFrame = frame;
+        // Capa que falhou (ex.: faltou memoria) ganha nova tentativa a cada ~5 s.
+        if (item.coverChecked && !item.icon && frame % 300 == 0) item.coverChecked = false;
         if (!item.coverChecked && next < 0) next = view[pos];
     };
     mark(selected);

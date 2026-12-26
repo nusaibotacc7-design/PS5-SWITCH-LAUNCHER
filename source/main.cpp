@@ -1903,7 +1903,7 @@ struct Wallpapers {
     }
 
     bool download(u64 id, const std::string& dest) {
-        if (!netReady || lowMem.load(std::memory_order_relaxed) || (id >> 56) == 0xFF) return false;
+        if (!netReady || (id >> 56) == 0xFF) return false;
         return downloadUrl("https://tinfoil.media/ti/" + titleHex(id) + "/1280/720/", dest);
     }
 
@@ -1917,7 +1917,11 @@ struct Wallpapers {
         if (readImageDims(path, hdrW, hdrH) && (hdrW < 1 || hdrH < 1 || hdrW > 8192 || hdrH > 8192))
             return nullptr;
         SDL_Surface* s = IMG_Load(path.c_str());
-        if (!s) return nullptr;
+        if (!s) {
+            // Cabecalho valido: provavelmente faltou memoria. Nao apagar o arquivo.
+            outOom = hdrW > 0 && hdrH > 0;
+            return nullptr;
+        }
         if (s->w < 1 || s->h < 1 || s->w > 8192 || s->h > 8192) {
             SDL_FreeSurface(s);
             return nullptr;
@@ -2122,6 +2126,7 @@ struct Wallpapers {
         if (pending == r.id && pendingGen == r.gen && pendingGlobal == r.gGen) pending = 0;
         if (!r.surf) {
             if (!r.aborted) failedUntil[r.id] = SDL_GetTicks() + (r.retryFast ? 2000u : 8000u);
+            if (r.retryFast) trim(cur, prev, curId, 1u);
             return;
         }
         int sw = r.surf->w, sh = r.surf->h;
@@ -2147,7 +2152,7 @@ struct Wallpapers {
         textures[r.id] = t;
         dims[t] = {sw, sh};
         order.push_back(r.id);
-        const size_t maxKeep = lowMem.load(std::memory_order_relaxed) ? 2u : (gIsQlaunch ? 5u : 8u);
+        const size_t maxKeep = lowMem.load(std::memory_order_relaxed) ? 2u : (gIsQlaunch ? 2u : 8u);
         trim(cur, prev, curId, maxKeep);
     }
 
@@ -2741,9 +2746,9 @@ struct Job {
             if (games.size() > 1) return;  // o usuario escolhe o jogo certo
             gameId = games[0].first;
         }
-        const int maxItems = gIsQlaunch ? 10 : 15;
+        const int maxItems = 15;
         std::string url = api + (logo ? (gWebpOk ? "/logos/game/" + gameId + "?mimes=image/png,image/webp" : "/logos/game/" + gameId + "?mimes=image/png")
-                                 : hero ? (gWebpOk ? "/heroes/game/" + gameId + "?mimes=image/png,image/jpeg,image/webp" : "/heroes/game/" + gameId + "?mimes=image/png,image/jpeg")
+                                 : hero ? (gWebpOk ? "/heroes/game/" + gameId + "?dimensions=1920x620&mimes=image/png,image/jpeg,image/webp" : "/heroes/game/" + gameId + "?dimensions=1920x620&mimes=image/png,image/jpeg")
                                         : (gWebpOk ? "/grids/game/" + gameId + "?dimensions=512x512,1024x1024&mimes=image/png,image/jpeg,image/webp" : "/grids/game/" + gameId + "?dimensions=512x512,1024x1024&mimes=image/png,image/jpeg"));
         url += "&types=static&nsfw=false&humor=false&limit=" + std::to_string(maxItems) + "&page=" + std::to_string(page);
         code = httpGet(url, key, body, &cancel);
@@ -4161,7 +4166,7 @@ struct Logos {
         if (!stale && failed) {
             failedUntil[id] = SDL_GetTicks() + 6000u;
         } else if (!stale && !cache.count(id)) {
-            if (cache.size() >= (gIsQlaunch ? 6u : MAX)) {  // descarta o usado ha mais tempo (protegendo curId)
+            if (cache.size() >= (gIsQlaunch ? 4u : MAX)) {  // descarta o usado ha mais tempo (protegendo curId)
                 auto old = cache.end();
                 for (auto i = cache.begin(); i != cache.end(); ++i) {
                     if (curId && i->first == curId) continue;
@@ -7179,6 +7184,14 @@ int main(int argc, char** argv) {
                 if (menuFrames == 1) heapAvailable("First menu present returned");
                 if (menuFrames == 30) heapAvailable("Covers window");
                 if (menuFrames == 120) heapAvailable("Menu frame 120");
+            }
+            // Diagnostico: memoria livre e tamanho dos caches a cada ~10 s.
+            if (gIsQlaunch && gFrame % 600 == 0) {
+                char m[96];
+                snprintf(m, sizeof(m), "Caches: fundos=%zu logos=%zu textos=%zu",
+                         gWalls.textures.size(), gLogos.cache.size(), gTextCache.size());
+                bootLog(m);
+                heapAvailable("Uso periodico");
             }
             if (gIsQlaunch && !scrollingNow && (firstFrame || (gFrame % 60 == 0))) {
                 const size_t freeHeap = heapAvailable();
