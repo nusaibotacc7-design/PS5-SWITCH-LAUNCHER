@@ -1568,11 +1568,21 @@ static SDL_Surface* readRaw(const std::string& src, const std::string& raw) {
     if (fread(&h, sizeof(h), 1, f) == 1 && h.magic == RAW_MAGIC && h.srcSize == (u32)st.st_size &&
         h.srcTime == (s64)st.st_mtime && h.w >= 1 && h.w <= 1280 && h.h >= 1 && h.h <= 720)
         s = SDL_CreateRGBSurfaceWithFormat(0, h.w, h.h, 32, SDL_PIXELFORMAT_RGBA32);
-    for (u32 y = 0; s && y < h.h; y++)
-        if (fread((u8*)s->pixels + y * s->pitch, 4, h.w, f) != h.w) {
+    if (s && s->pitch == (int)h.w * 4) {
+        const size_t total = (size_t)h.w * h.h * 4;
+        // pula o buffer pequeno do stdio: o fsdev le direto para a imagem
+        if (lseek(fileno(f), sizeof(h), SEEK_SET) != (off_t)sizeof(h) ||
+            read(fileno(f), s->pixels, total) != (ssize_t)total) {
             SDL_FreeSurface(s);
             s = nullptr;
         }
+    } else {
+        for (u32 y = 0; s && y < h.h; y++)
+            if (fread((u8*)s->pixels + y * s->pitch, 4, h.w, f) != h.w) {
+                SDL_FreeSurface(s);
+                s = nullptr;
+            }
+    }
     fclose(f);
     return s;
 }
@@ -1583,6 +1593,7 @@ static void writeRaw(const std::string& src, const std::string& raw, SDL_Surface
         stat(src.c_str(), &st) != 0) return;
     FILE* f = fopen(raw.c_str(), "wb");
     if (!f) return;
+    setvbuf(f, nullptr, _IOFBF, 64 * 1024);
     RawHead h{RAW_MAGIC, (u32)s->w, (u32)s->h, (u32)st.st_size, (s64)st.st_mtime};
     bool ok = fwrite(&h, sizeof(h), 1, f) == 1;
     for (int y = 0; ok && y < s->h; y++)
@@ -2837,9 +2848,9 @@ struct Job {
         }
         const int maxItems = 15;
         std::string url = api + (logo ? (gWebpOk ? "/logos/game/" + gameId + "?mimes=image/png,image/webp" : "/logos/game/" + gameId + "?mimes=image/png")
-                                 : hero ? (gWebpOk ? "/heroes/game/" + gameId + "?dimensions=1920x620&mimes=image/png,image/jpeg,image/webp" : "/heroes/game/" + gameId + "?dimensions=1920x620&mimes=image/png,image/jpeg")
+                                 : hero ? (gWebpOk ? "/heroes/game/" + gameId + "?dimensions=1920x620,1600x650&mimes=image/png,image/jpeg,image/webp" : "/heroes/game/" + gameId + "?dimensions=1920x620,1600x650&mimes=image/png,image/jpeg")
                                         : (gWebpOk ? "/grids/game/" + gameId + "?dimensions=512x512,1024x1024&mimes=image/png,image/jpeg,image/webp" : "/grids/game/" + gameId + "?dimensions=512x512,1024x1024&mimes=image/png,image/jpeg"));
-        url += "&types=static&nsfw=false&humor=false&limit=" + std::to_string(maxItems) + "&page=" + std::to_string(page);
+        url += "&types=static&nsfw=false&humor=false&limit=" + std::to_string(maxItems * 3) + "&page=" + std::to_string(page / 3);
         code = httpGet(url, key, body, &cancel);
         if (code == 401) { error = "Chave do SteamGridDB inválida"; return; }
         if (code != 200 && code != 404) { error = "Falha ao listar as imagens"; return; }
@@ -2849,7 +2860,9 @@ struct Job {
         JVal list = jsonParse(p);
         data = list.get("data");
         if (!data) { noImage = true; return; }
+        int skip = (page % 3) * maxItems;
         for (const JVal& e : data->arr) {
+            if (skip > 0) { skip--; continue; }
             if ((int)results.size() >= maxItems || SDL_AtomicGet(&cancel)) break;
             const JVal *u = e.get("url"), *t = e.get("thumb");
             if (!u || !t) continue;
@@ -4925,6 +4938,9 @@ static void runAction(Action a, int arg) {
                 removeBackgrounds(dir);
                 removeMediaFiles(dir, "cover");
                 removeMediaFiles(dir, "logo");
+                // apaga tambem as copias convertidas deste jogo
+                for (const char* n : {"_cover.raw", "_logo.raw", "_bg.raw"})
+                    remove((std::string(CACHE_DIR "/") + titleHex(g->id) + n).c_str());
                 gLogos.drop(g->id);
                 gWalls.invalidate(g->id, app.bgCur, app.bgPrev);
                 if (app.bgCur == g->blur) app.bgCur = nullptr;
@@ -5465,7 +5481,7 @@ static void update(float dt) {
         app.hx = (float)(app.game % 18 % 6);
         app.hy = (float)(app.game % 18 / 6);
     }
-    app.bgT = std::min(1.0f, app.bgT + dt * 2.2f);
+    app.bgT = std::min(1.0f, app.bgT + dt * 3.5f);
 
     if (gHasRunningApp && appletApplicationCheckFinished(&gRunningApp)) {
         clearRunningApp();
@@ -5536,8 +5552,8 @@ static void update(float dt) {
                            (app.grid && (std::fabs(app.hx - (float)(app.game % 18 % 6)) > 0.04f ||
                                          std::fabs(app.hy - (float)(app.game % 18 / 6)) > 0.04f));
     // Adia upload/descarte de texturas e leitura em SD enquanto a animacao de rolagem esta acontecendo
-    if (gAllowHomeArtwork && !scrolling && app.selTime >= 0.16f) gLogos.poll(g ? g->id : 0);
-    if (app.screen == SCR_HOME && gTheme != 1 && !app.grid && g && !scrolling && app.selTime > 0.24f) {
+    if (gAllowHomeArtwork && !scrolling && app.selTime >= 0.08f) gLogos.poll(g ? g->id : 0);
+    if (app.screen == SCR_HOME && gTheme != 1 && !app.grid && g && !scrolling && app.selTime > 0.12f) {
         // carrega o logo atual e depois os vizinhos (sob pressao de memoria, somente o atual)
         const int maxCheck = gLowMemoryMode ? 1 : 3;
         const int order[3] = {app.game, app.game + 1, app.game - 1};
@@ -5551,13 +5567,13 @@ static void update(float dt) {
             }
         }
     }
-    if (gAllowHomeArtwork && (!app.bgCur || (!scrolling && app.selTime >= 0.16f)))
+    if (gAllowHomeArtwork && (!app.bgCur || (!scrolling && app.selTime >= 0.08f)))
         gWalls.poll(app.bgCur, app.bgPrev, g ? g->id : 0);
     SDL_Texture* want = nullptr;
     if (g) {
         // solicita o wallpaper apos a selecao assentar para manter 60 FPS constantes na rolagem
         if (app.screen == SCR_HOME && gTheme != 1 && !scrolling &&
-            (app.selTime > 0.24f || (!gWalls.get(g->id) && !gWalls.isPending(g->id) && app.selTime > 0.08f)))
+            (app.selTime > 0.12f || (!gWalls.get(g->id) && !gWalls.isPending(g->id) && app.selTime > 0.08f)))
             gWalls.request(g->id);
         want = gWalls.get(g->id);
         if (!want) {
@@ -7189,22 +7205,9 @@ int main(int argc, char** argv) {
         bool logosStarted = false, wallsStarted = false;
         bootLog("Ready");
         bool wasInGame = false;
-        // O RTC continua contando no repouso: ativa a tela de despertar em ate 1 segundo.
-        u64 rtcLast = 0;
-        timeGetCurrentTime(TimeType_Default, &rtcLast);
         while (app.running && pumpEvents()) {
             Uint64 now = SDL_GetPerformanceCounter();
             double elapsedSec = (double)(now - last) / freq;
-            u64 rtcNow = rtcLast;
-            if (R_SUCCEEDED(timeGetCurrentTime(TimeType_Default, &rtcNow))) {
-                if (app.screen == SCR_HOME && !(gHasRunningApp && gGameInFront) &&
-                    ((rtcNow >= rtcLast + 1 && elapsedSec >= 0.85) || rtcNow >= rtcLast + 2)) {
-                    enterLockState();
-                    gSleepRequested = false;
-                    if (gIsQlaunch) gQlaunchNeedForeground = true;
-                }
-                rtcLast = rtcNow;
-            }
             if (gIsQlaunch && gQlaunchNeedForeground) {
                 gQlaunchNeedForeground = false;
                 gGameInFront = false;
@@ -7230,11 +7233,6 @@ int main(int argc, char** argv) {
 
             gInput.update(dt);
             handleInput(gInput.down);
-            // Teclado e applets bloqueiam aqui; so reseta o relogio quando houve pausa longa.
-            if (gInput.down && elapsedSec > 0.2) {
-                timeGetCurrentTime(TimeType_Default, &rtcLast);
-                last = SDL_GetPerformanceCounter();
-            }
             if (!app.running) break;
             const bool menu = gIsQlaunch && !app.locked && app.screen == SCR_HOME;
             const bool scrollingNow = (std::fabs(app.gameAnim - (float)app.game) > 0.025f) ||
