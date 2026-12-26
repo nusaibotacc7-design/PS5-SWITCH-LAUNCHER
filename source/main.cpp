@@ -1554,13 +1554,58 @@ static void dropIcon(Item& it) {
     it.iconW = it.iconH = 0;
 }
 
+// Imagens ja convertidas ficam no SD: reabrir nao precisa decodificar PNG/JPEG.
+struct RawHead { u32 magic, w, h, srcSize; s64 srcTime; };
+static const u32 RAW_MAGIC = 0x32474250u;
+
+static SDL_Surface* readRaw(const std::string& src, const std::string& raw) {
+    struct stat st{};
+    if (stat(src.c_str(), &st) != 0) return nullptr;
+    FILE* f = fopen(raw.c_str(), "rb");
+    if (!f) return nullptr;
+    RawHead h{};
+    SDL_Surface* s = nullptr;
+    if (fread(&h, sizeof(h), 1, f) == 1 && h.magic == RAW_MAGIC && h.srcSize == (u32)st.st_size &&
+        h.srcTime == (s64)st.st_mtime && h.w >= 1 && h.w <= 1280 && h.h >= 1 && h.h <= 720)
+        s = SDL_CreateRGBSurfaceWithFormat(0, h.w, h.h, 32, SDL_PIXELFORMAT_RGBA32);
+    for (u32 y = 0; s && y < h.h; y++)
+        if (fread((u8*)s->pixels + y * s->pitch, 4, h.w, f) != h.w) {
+            SDL_FreeSurface(s);
+            s = nullptr;
+        }
+    fclose(f);
+    return s;
+}
+
+static void writeRaw(const std::string& src, const std::string& raw, SDL_Surface* s) {
+    struct stat st{};
+    if (!s || s->format->format != SDL_PIXELFORMAT_RGBA32 || s->w > 1280 || s->h > 720 ||
+        stat(src.c_str(), &st) != 0) return;
+    FILE* f = fopen(raw.c_str(), "wb");
+    if (!f) return;
+    RawHead h{RAW_MAGIC, (u32)s->w, (u32)s->h, (u32)st.st_size, (s64)st.st_mtime};
+    bool ok = fwrite(&h, sizeof(h), 1, f) == 1;
+    for (int y = 0; ok && y < s->h; y++)
+        ok = fwrite((u8*)s->pixels + y * s->pitch, 4, s->w, f) == (size_t)s->w;
+    if (fclose(f) != 0) ok = false;
+    if (!ok) remove(raw.c_str());
+}
+
 static void loadIcon(Item& it, SDL_Surface* original = nullptr) {
     dropIcon(it);
     it.coverChecked = true;
     it.coverFrame = gFrame;
     SDL_Surface* icon = nullptr;
     std::string cover = findMediaFile(std::string(MEDIA_DIR "/") + titleHex(it.id), "cover");
-    if (!cover.empty()) icon = IMG_Load(cover.c_str());
+    if (!cover.empty()) {
+        const std::string raw = std::string(CACHE_DIR "/") + titleHex(it.id) + "_cover.raw";
+        icon = readRaw(cover, raw);
+        if (!icon) {
+            icon = shrink(IMG_Load(cover.c_str()), 320);
+            writeRaw(cover, raw, icon);
+        }
+    }
+    const bool custom = icon != nullptr;
     if (icon) {
         if (original) SDL_FreeSurface(original);
     } else if (original) {
@@ -1574,7 +1619,7 @@ static void loadIcon(Item& it, SDL_Surface* original = nullptr) {
             icon = loadSurfaceFromMem(ctl->icon, std::min((size_t)(size - sizeof(ctl->nacp)), sizeof(ctl->icon)));
         std::free(ctl);
     }
-    icon = shrink(icon, 256);
+    icon = shrink(icon, custom ? 320 : 256);
     if (icon) {
         it.icon = textureFromSurface(icon);
         if (it.icon) SDL_QueryTexture(it.icon, nullptr, nullptr, &it.iconW, &it.iconH);
@@ -1820,6 +1865,7 @@ struct Wallpapers {
 
     // somente thread principal
     std::map<u64, SDL_Texture*> textures;
+    std::vector<SDL_Texture*> spare;
     std::map<SDL_Texture*, std::pair<int, int>> dims;
     std::vector<u64> order;
     std::map<u64, u32> failedUntil;
@@ -1980,24 +2026,33 @@ struct Wallpapers {
         return out;
     }
 
+    static SDL_Surface* loadCached(const std::string& src, const std::string& raw, bool compact, bool& outOom) {
+        outOom = false;
+        if (SDL_Surface* r = readRaw(src, raw)) return r;
+        SDL_Surface* s = loadScaled(src, compact, outOom);
+        if (!compact) writeRaw(src, raw, s);  // nao grava a versao reduzida
+        return s;
+    }
+
     SDL_Surface* resolve(u64 id, bool force, bool compact, bool& outOom) {
         outOom = false;
+        const std::string raw = std::string(CACHE_DIR "/") + titleHex(id) + "_bg.raw";
         std::string hex = titleHex(id);
         std::string local = findMediaFile(std::string(MEDIA_DIR "/") + hex, "bg");
         if (!local.empty()) {
-            SDL_Surface* s = loadScaled(local, compact, outOom);
+            SDL_Surface* s = loadCached(local, raw, compact, outOom);
             if (s) return s;
             return nullptr;  // nao troca imagem escolhida pelo usuario por cache antigo
         }
         std::string cache = std::string(CACHE_DIR "/") + hex + "_bg.jpg";
         if (!force && fileExists(cache)) {
-            SDL_Surface* s = loadScaled(cache, compact, outOom);
+            SDL_Surface* s = loadCached(cache, raw, compact, outOom);
             if (s) return s;
             if (!outOom) remove(cache.c_str());  // so apaga cache realmente corrompido
             else return nullptr;
         }
         if (download(id, cache)) {
-            SDL_Surface* s = loadScaled(cache, compact, outOom);
+            SDL_Surface* s = loadCached(cache, raw, compact, outOom);
             if (s) return s;
             if (!outOom) remove(cache.c_str());
         }
@@ -2078,6 +2133,36 @@ struct Wallpapers {
         SDL_UnlockMutex(mtx);
     }
 
+    void recycle(SDL_Texture* t) {
+        if (spare.size() < 2) spare.push_back(t);
+        else SDL_DestroyTexture(t);
+    }
+
+    SDL_Texture* upload(SDL_Surface* s) {
+        if (s->format->format != SDL_PIXELFORMAT_RGBA32) return textureFromSurface(s);
+        SDL_Texture* t = nullptr;
+        for (size_t i = 0; i < spare.size(); i++) {
+            Uint32 fmt = 0;
+            int w = 0, h = 0;
+            if (SDL_QueryTexture(spare[i], &fmt, nullptr, &w, &h) == 0 &&
+                fmt == SDL_PIXELFORMAT_RGBA32 && w == s->w && h == s->h) {
+                t = spare[i];
+                spare.erase(spare.begin() + i);
+                break;
+            }
+        }
+        if (!t) {
+            t = SDL_CreateTexture(gRen, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, s->w, s->h);
+            if (!t) return nullptr;
+        }
+        SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
+        if (SDL_UpdateTexture(t, nullptr, s->pixels, s->pitch) != 0) {
+            SDL_DestroyTexture(t);
+            return nullptr;
+        }
+        return t;
+    }
+
     void trim(SDL_Texture* cur, SDL_Texture* prev, u64 curId, size_t maxKeep) {
         for (size_t i = 0; order.size() > maxKeep && i < order.size();) {
             SDL_Texture* v = textures[order[i]];
@@ -2086,7 +2171,7 @@ struct Wallpapers {
                 continue;
             }
             dims.erase(v);
-            SDL_DestroyTexture(v);
+            recycle(v);
             textures.erase(order[i]);
             order.erase(order.begin() + i);
         }
@@ -2130,10 +2215,12 @@ struct Wallpapers {
             return;
         }
         int sw = r.surf->w, sh = r.surf->h;
-        SDL_Texture* t = textureFromSurface(r.surf);
+        SDL_Texture* t = upload(r.surf);
         if (!t) {
             trim(cur, prev, curId, 1u);
-            t = textureFromSurface(r.surf);
+            for (auto* x : spare) SDL_DestroyTexture(x);
+            spare.clear();
+            t = upload(r.surf);
         }
         SDL_FreeSurface(r.surf);
         if (!t) {
@@ -2235,6 +2322,8 @@ struct Wallpapers {
         done.clear();
         for (auto& t : textures) SDL_DestroyTexture(t.second);
         textures.clear();
+        for (auto* x : spare) SDL_DestroyTexture(x);
+        spare.clear();
         dims.clear();
         order.clear();
         failedUntil.clear();
@@ -4090,7 +4179,12 @@ struct Logos {
                 struct stat st{};
                 const size_t maxBytes = gIsQlaunch ? (16u * 1024 * 1024) : (32u * 1024 * 1024);
                 if (stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && (size_t)st.st_size <= maxBytes) {
-                    s = shrink(IMG_Load(p.c_str()), 420);
+                    const std::string raw = std::string(CACHE_DIR "/") + titleHex(id) + "_logo.raw";
+                    s = readRaw(p, raw);
+                    if (!s) {
+                        s = shrink(IMG_Load(p.c_str()), 640);
+                        writeRaw(p, raw, s);
+                    }
                     if (!s) decodeFailed = true;
                 }
             }
