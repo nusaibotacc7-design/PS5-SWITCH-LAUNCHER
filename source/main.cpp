@@ -18,6 +18,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -695,6 +696,8 @@ static std::string ellipsize(std::string s, int size, bool bold, int maxW) {
 // ============================================================================
 enum Sfx { SFX_MOVE, SFX_SELECT, SFX_BACK, SFX_TAB, SFX_COUNT };
 
+static size_t heapAvailable(const char* stage = nullptr);
+
 struct Audio {
     bool ok = false;
     bool sfxOn = true;
@@ -786,16 +789,21 @@ struct Audio {
         return gTheme == 1 ? "ps4/" : gTheme == 2 ? "modern/" : "ps5/";
     }
 
-    // Pad ambiente distinto e fiel para cada tema em loop perfeito (16s)
+    // Pad ambiente distinto e fiel para cada tema em loop perfeito
     void synthAmbient() {
+        std::vector<Sint16>().swap(ambientPcm);
+        if (rate <= 0 || channels <= 0) return;
         const float len = 16.0f;
-        int frames = (int)(len * rate);
-        ambientPcm.resize(frames * channels);
         float lp[2] = {0.0f, 0.0f};
         float lpAlpha = clampf(2.0f * PI_F * 680.0f / rate, 0.01f, 0.5f);
 
         if (gTheme == 1) {
             // Tema 1 (PS4): pad ambiental profundo, calmo, ondas graves suaves (Cmaj7 grave)
+            const int frames = (int)(len * rate);
+            const size_t samples = (size_t)frames * (size_t)channels;
+            const size_t needBytes = samples * sizeof(Sint16);
+            if (gIsQlaunch && heapAvailable() < needBytes + 8u * 1024 * 1024) return;
+            ambientPcm.resize(samples);
             const float base[5] = {65.41f, 98.00f, 123.47f, 130.81f, 196.00f};
             float f[5];
             for (int k = 0; k < 5; k++) f[k] = std::round(base[k] * len) / len;
@@ -813,11 +821,16 @@ struct Audio {
                     s *= wave;
                     int ch = c < 2 ? c : 0;
                     lp[ch] += (s - lp[ch]) * lpAlpha;
-                    ambientPcm[i * channels + c] = (Sint16)(clampf(lp[ch] * 2.2f, -1, 1) * 32000);
+                    ambientPcm[(size_t)i * channels + c] = (Sint16)(clampf(lp[ch] * 2.2f, -1, 1) * 32000);
                 }
             }
         } else if (gTheme == 2) {
             // Tema 2 (Moderno): atmosfera minimalista futurista limpa com pulso grave suave e notas espaciais
+            const int frames = (int)(len * rate);
+            const size_t samples = (size_t)frames * (size_t)channels;
+            const size_t needBytes = samples * sizeof(Sint16);
+            if (gIsQlaunch && heapAvailable() < needBytes + 8u * 1024 * 1024) return;
+            ambientPcm.resize(samples);
             const float base[4] = {73.42f, 110.00f, 146.83f, 220.00f};
             const float bell[4] = {440.00f, 554.37f, 659.25f, 880.00f};
             float f[4], fb[4];
@@ -847,15 +860,18 @@ struct Audio {
                     }
                     int ch = c < 2 ? c : 0;
                     lp[ch] += (s - lp[ch]) * lpAlpha;
-                    ambientPcm[i * channels + c] = (Sint16)(clampf(lp[ch] * 2.2f, -1, 1) * 32000);
+                    ambientPcm[(size_t)i * channels + c] = (Sint16)(clampf(lp[ch] * 2.2f, -1, 1) * 32000);
                 }
             }
         } else {
-            // Tema 0 (PS5): paisagem sonora cosmica eterea e evolutiva (loop perfeito de 24s)
-            // Progressao suave Fmaj9 -> Cmaj9/E -> Dm11 -> Fmaj9 com coro estereo e brilho cristalino
-            const float ps5Len = 24.0f;
-            frames = (int)(ps5Len * rate);
-            ambientPcm.resize(frames * channels);
+            // Tema 0 (PS5): paisagem sonora cosmica eterea e evolutiva (alocacao unica, sem pico duplo de RAM)
+            // 12s no qlaunch (~2.3 MiB) / 16s no .nro (~3.1 MiB) em vez de 16s->24s (que causava pico de 7.7 MiB).
+            const float ps5Len = gIsQlaunch ? 12.0f : 16.0f;
+            const int frames = (int)(ps5Len * rate);
+            const size_t samples = (size_t)frames * (size_t)channels;
+            const size_t needBytes = samples * sizeof(Sint16);
+            if (gIsQlaunch && heapAvailable() < needBytes + 8u * 1024 * 1024) return;
+            ambientPcm.resize(samples);
             const float chords[4][5] = {
                 {87.31f, 130.81f, 164.81f, 196.00f, 261.63f},  // Fmaj9
                 {82.41f, 130.81f, 164.81f, 196.00f, 293.66f},  // Cmaj9/E
@@ -872,46 +888,57 @@ struct Audio {
             const float subF = std::round(43.65f * ps5Len) / ps5Len;
             const float seg = ps5Len / 4.0f;
             const float twoPiOverLen = 2.0f * PI_F / ps5Len;
+            const float detStep = 1.0f / ps5Len;
+            float a = lpAlpha;
+            float cw[4] = {0, 0, 0, 0};
+            float subLfo[2] = {1.0f, 1.0f};
+            float slowLfo[2][5];
+            float shimGain[2][4];
             for (int i = 0; i < frames; i++) {
-                float t = (float)i / rate;
-                // Filtro passa-baixa que respira suavemente ao longo do loop
-                float breathe = 0.5f + 0.5f * std::sin(twoPiOverLen * t);
-                float cutoff = 560.0f + 290.0f * breathe;
-                float a = clampf(2.0f * PI_F * cutoff / rate, 0.01f, 0.5f);
-                // Pesos suaves de crossfade circular entre os 4 acordes
-                float cw[4];
-                for (int m = 0; m < 4; m++) {
-                    float d = std::fabs(t - (m * seg + seg * 0.5f));
-                    if (d > ps5Len * 0.5f) d = ps5Len - d;
-                    float u = clampf(1.0f - d / (seg * 0.85f), 0.0f, 1.0f);
-                    cw[m] = u * u * (3.0f - 2.0f * u);
+                const float t = (float)i / rate;
+                // Atualiza moduladores lentos em blocos de 32 amostras (1.5 kHz): sem travar a UI e sem perda audivel.
+                if ((i & 31) == 0) {
+                    float breathe = 0.5f + 0.5f * std::sin(twoPiOverLen * t);
+                    float cutoff = 560.0f + 290.0f * breathe;
+                    a = clampf(2.0f * PI_F * cutoff / rate, 0.01f, 0.5f);
+                    for (int m = 0; m < 4; m++) {
+                        float d = std::fabs(t - (m * seg + seg * 0.5f));
+                        if (d > ps5Len * 0.5f) d = ps5Len - d;
+                        float u = clampf(1.0f - d / (seg * 0.85f), 0.0f, 1.0f);
+                        cw[m] = u * u * (3.0f - 2.0f * u);
+                    }
+                    for (int ch = 0; ch < 2; ch++) {
+                        float chOff = (ch == 1) ? 0.55f : 0.0f;
+                        subLfo[ch] = 0.72f + 0.28f * std::sin(twoPiOverLen * t + chOff * 0.4f);
+                        for (int k = 0; k < 5; k++)
+                            slowLfo[ch][k] = 0.62f + 0.38f * std::sin(twoPiOverLen * (k + 1) * t + k * 1.3f + ch * 1.15f);
+                        for (int m = 0; m < 4; m++) {
+                            float sEnv = 0.5f + 0.5f * std::sin(twoPiOverLen * 2.0f * t + m * 1.57f + ch * 0.9f);
+                            shimGain[ch][m] = 0.006f + 0.011f * sEnv * sEnv;
+                        }
+                    }
                 }
+                const float subSample = std::sin(2.0f * PI_F * subF * t) * 0.052f;
                 for (int c = 0; c < channels; c++) {
-                    float chOff = (c == 1) ? 0.55f : 0.0f;
-                    float s = 0.0f;
-                    // Sub-grave aveludado constante (calor do pad PS5)
-                    float subLfo = 0.72f + 0.28f * std::sin(twoPiOverLen * t + chOff * 0.4f);
-                    s += std::sin(2.0f * PI_F * subF * t) * 0.052f * subLfo;
-                    // Acordes evolutivos estereo com leve batimento de coro
+                    const int ch = c < 2 ? c : 0;
+                    const float chOff = (ch == 1) ? 0.55f : 0.0f;
+                    const float detDir = (ch == 1 ? 1.0f : -1.0f) * detStep;
+                    float s = subSample * subLfo[ch];
                     for (int m = 0; m < 4; m++) {
                         if (cw[m] <= 0.001f) continue;
                         float pad = 0.0f;
                         for (int k = 0; k < 5; k++) {
-                            float slow = 0.62f + 0.38f * std::sin(twoPiOverLen * (k + 1) * t + k * 1.3f + c * 1.15f);
-                            float det = (c == 1 ? 1.0f : -1.0f) * (1.0f / ps5Len) * (k == 0 ? 0.0f : 1.0f);
+                            float det = (k == 0) ? 0.0f : detDir;
                             float w = 2.0f * PI_F * (cf[m][k] + det) * t + chOff * k * 0.7f;
                             float voice = std::sin(w) + 0.16f * std::sin(w * 2.0f + 0.4f);
-                            pad += voice * slow * (0.040f - k * 0.0045f);
+                            pad += voice * slowLfo[ch][k] * (0.040f - k * 0.0045f);
                         }
-                        // Brilho cristalino bem sutil acima do acorde
-                        float shimEnv = 0.5f + 0.5f * std::sin(twoPiOverLen * 2.0f * t + m * 1.57f + c * 0.9f);
                         float shimW = 2.0f * PI_F * sf[m] * t + chOff;
-                        pad += std::sin(shimW) * (0.006f + 0.011f * shimEnv * shimEnv);
+                        pad += std::sin(shimW) * shimGain[ch][m];
                         s += pad * cw[m];
                     }
-                    int ch = c < 2 ? c : 0;
                     lp[ch] += (s - lp[ch]) * a;
-                    ambientPcm[i * channels + c] = (Sint16)(clampf(lp[ch] * 2.35f, -1.0f, 1.0f) * 32000);
+                    ambientPcm[(size_t)i * channels + c] = (Sint16)(clampf(lp[ch] * 2.35f, -1.0f, 1.0f) * 32000);
                 }
             }
         }
@@ -1017,7 +1044,8 @@ struct Audio {
         if (!bgm.empty()) music = Mix_LoadMUS(bgm.c_str());
         if (!music && s16) {
             synthAmbient();
-            ambient = Mix_QuickLoad_RAW((Uint8*)ambientPcm.data(), (Uint32)(ambientPcm.size() * sizeof(Sint16)));
+            if (!ambientPcm.empty())
+                ambient = Mix_QuickLoad_RAW((Uint8*)ambientPcm.data(), (Uint32)(ambientPcm.size() * sizeof(Sint16)));
         }
         applyVolumes();
         startLoadedMusic();
@@ -1026,7 +1054,8 @@ struct Audio {
     void init() {
         if (ok) return;
         bootLog("Mixer open");
-        if (Mix_OpenAudio(48000, AUDIO_S16SYS, 2, 1024) != 0) {
+        const int chunkSize = gIsQlaunch ? 2048 : 1024;
+        if (Mix_OpenAudio(48000, AUDIO_S16SYS, 2, chunkSize) != 0) {
             bootLog("Mixer unavailable");
             bootLog(Mix_GetError());
             return;
@@ -1102,12 +1131,16 @@ struct Audio {
 
     void shutdown() {
         if (!ok) return;
+        ok = false;
         Mix_HaltChannel(-1);
         Mix_HaltMusic();
-        for (int i = 0; i < SFX_COUNT; i++)
-            if (chunk[i]) Mix_FreeChunk(chunk[i]);
-        if (ambient) Mix_FreeChunk(ambient);
-        if (music) Mix_FreeMusic(music);
+        for (int i = 0; i < SFX_COUNT; i++) {
+            if (chunk[i]) { Mix_FreeChunk(chunk[i]); chunk[i] = nullptr; }
+            std::vector<Sint16>().swap(pcm[i]);
+        }
+        if (ambient) { Mix_FreeChunk(ambient); ambient = nullptr; }
+        std::vector<Sint16>().swap(ambientPcm);
+        if (music) { Mix_FreeMusic(music); music = nullptr; }
         Mix_CloseAudio();
     }
 };
@@ -1314,17 +1347,23 @@ static bool scaleDirectBilinear(SDL_Surface* src, const SDL_Rect& crop, SDL_Surf
                 outRow[x * 4 + 2] = (Uint8)((b0 * iwy + b1 * wy) >> 8);
                 outRow[x * 4 + 3] = 255;
             } else {
-                // Interpola com alfa premultiplicado para evitar halos escuros em logos PNG.
-                Uint32 w00 = iwx * iwy * a00, w10 = wx * iwy * a10, w01 = iwx * wy * a01, w11 = wx * wy * a11;
-                Uint32 wSum = w00 + w10 + w01 + w11;
-                Uint32 a0 = (a00 * iwx + a10 * wx) >> 8;
-                Uint32 a1 = (a01 * iwx + a11 * wx) >> 8;
-                Uint32 aOut = (a0 * iwy + a1 * wy) >> 8;
+                // Interpola com alfa premultiplicado em 64 bits para evitar overflow e halos em logos PNG.
+                const uint64_t w00 = (uint64_t)iwx * (uint64_t)iwy * (uint64_t)a00;
+                const uint64_t w10 = (uint64_t)wx  * (uint64_t)iwy * (uint64_t)a10;
+                const uint64_t w01 = (uint64_t)iwx * (uint64_t)wy  * (uint64_t)a01;
+                const uint64_t w11 = (uint64_t)wx  * (uint64_t)wy  * (uint64_t)a11;
+                const uint64_t wSum = w00 + w10 + w01 + w11;
+                const Uint32 a0 = (a00 * iwx + a10 * wx) >> 8;
+                const Uint32 a1 = (a01 * iwx + a11 * wx) >> 8;
+                const Uint32 aOut = (a0 * iwy + a1 * wy) >> 8;
                 if (wSum > 0) {
-                    outRow[x * 4 + 0] = (Uint8)((r00 * w00 + r10 * w10 + r01 * w01 + r11 * w11) / wSum);
-                    outRow[x * 4 + 1] = (Uint8)((g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11) / wSum);
-                    outRow[x * 4 + 2] = (Uint8)((b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11) / wSum);
-                    outRow[x * 4 + 3] = (Uint8)aOut;
+                    const uint64_t rSum = (uint64_t)r00 * w00 + (uint64_t)r10 * w10 + (uint64_t)r01 * w01 + (uint64_t)r11 * w11;
+                    const uint64_t gSum = (uint64_t)g00 * w00 + (uint64_t)g10 * w10 + (uint64_t)g01 * w01 + (uint64_t)g11 * w11;
+                    const uint64_t bSum = (uint64_t)b00 * w00 + (uint64_t)b10 * w10 + (uint64_t)b01 * w01 + (uint64_t)b11 * w11;
+                    outRow[x * 4 + 0] = (Uint8)std::min<uint64_t>(255u, rSum / wSum);
+                    outRow[x * 4 + 1] = (Uint8)std::min<uint64_t>(255u, gSum / wSum);
+                    outRow[x * 4 + 2] = (Uint8)std::min<uint64_t>(255u, bSum / wSum);
+                    outRow[x * 4 + 3] = (Uint8)std::min<Uint32>(255u, aOut);
                 } else {
                     outRow[x * 4 + 0] = outRow[x * 4 + 1] = outRow[x * 4 + 2] = outRow[x * 4 + 3] = 0;
                 }
@@ -1392,25 +1431,46 @@ static bool readImageDims(const std::string& path, int& outW, int& outH) {
         fclose(f);
         return outW > 0 && outH > 0;
     }
-    if (got >= 30 && std::memcmp(h, "RIFF", 4) == 0 && std::memcmp(h + 8, "WEBP", 4) == 0) {
-        if (std::memcmp(h + 12, "VP8X", 4) == 0) {
-            outW = 1 + ((int)h[24] | ((int)h[25] << 8) | ((int)h[26] << 16));
-            outH = 1 + ((int)h[27] | ((int)h[28] << 8) | ((int)h[29] << 16));
-        } else if (std::memcmp(h + 12, "VP8L", 4) == 0 && h[20] == 0x2F) {
-            unsigned int bits = (unsigned int)h[21] | ((unsigned int)h[22] << 8) |
-                                ((unsigned int)h[23] << 16) | ((unsigned int)h[24] << 24);
-            outW = 1 + (int)(bits & 0x3FFFU);
-            outH = 1 + (int)((bits >> 14) & 0x3FFFU);
-        } else if (std::memcmp(h + 12, "VP8 ", 4) == 0 && h[23] == 0x9D && h[24] == 0x01 && h[25] == 0x2A) {
-            outW = ((int)h[26] | ((int)h[27] << 8)) & 0x3FFF;
-            outH = ((int)h[28] | ((int)h[29] << 8)) & 0x3FFF;
+    if (got >= 16 && std::memcmp(h, "RIFF", 4) == 0 && std::memcmp(h + 8, "WEBP", 4) == 0) {
+        if (fseek(f, 12, SEEK_SET) == 0) {
+            for (int iter = 0; iter < 64; iter++) {
+                unsigned char ch[8];
+                if (fread(ch, 1, 8, f) != 8) break;
+                uint32_t sz = (uint32_t)ch[4] | ((uint32_t)ch[5] << 8) | ((uint32_t)ch[6] << 16) | ((uint32_t)ch[7] << 24);
+                if (std::memcmp(ch, "VP8X", 4) == 0 && sz >= 10) {
+                    unsigned char p[10];
+                    if (fread(p, 1, 10, f) == 10) {
+                        outW = 1 + ((int)p[4] | ((int)p[5] << 8) | ((int)p[6] << 16));
+                        outH = 1 + ((int)p[7] | ((int)p[8] << 8) | ((int)p[9] << 16));
+                    }
+                    break;
+                } else if (std::memcmp(ch, "VP8L", 4) == 0 && sz >= 5) {
+                    unsigned char p[5];
+                    if (fread(p, 1, 5, f) == 5 && p[0] == 0x2F) {
+                        unsigned int bits = (unsigned int)p[1] | ((unsigned int)p[2] << 8) |
+                                            ((unsigned int)p[3] << 16) | ((unsigned int)p[4] << 24);
+                        outW = 1 + (int)(bits & 0x3FFFU);
+                        outH = 1 + (int)((bits >> 14) & 0x3FFFU);
+                    }
+                    break;
+                } else if (std::memcmp(ch, "VP8 ", 4) == 0 && sz >= 10) {
+                    unsigned char p[10];
+                    if (fread(p, 1, 10, f) == 10 && p[3] == 0x9D && p[4] == 0x01 && p[5] == 0x2A) {
+                        outW = ((int)p[6] | ((int)p[7] << 8)) & 0x3FFF;
+                        outH = ((int)p[8] | ((int)p[9] << 8)) & 0x3FFF;
+                    }
+                    break;
+                }
+                long skip = (long)sz + (long)(sz & 1U);
+                if (skip < 0 || fseek(f, skip, SEEK_CUR) != 0) break;
+            }
         }
         fclose(f);
         return outW > 0 && outH > 0;
     }
     if (got >= 4 && h[0] == 0xFF && h[1] == 0xD8) {
         if (fseek(f, 2, SEEK_SET) == 0) {
-            for (int iter = 0; iter < 512; iter++) {
+            for (int iter = 0; iter < 1024; iter++) {
                 int c = fgetc(f);
                 if (c == EOF) break;
                 if (c != 0xFF) continue;
@@ -1755,7 +1815,7 @@ struct Wallpapers {
     bool wantedForce = false;
     u32 globalGen = 0;
     std::map<u64, u32> itemGen;
-    struct DoneEntry { u64 id; u32 gen; u32 gGen; SDL_Surface* surf; bool retryFast; };
+    struct DoneEntry { u64 id; u32 gen; u32 gGen; SDL_Surface* surf; bool retryFast; bool aborted; };
     std::vector<DoneEntry> done;
 
     // somente thread principal
@@ -1821,11 +1881,11 @@ struct Wallpapers {
         curl_easy_setopt(c, CURLOPT_XFERINFODATA, this);
         CURLcode res = curl_easy_perform(c);
         curl_easy_cleanup(c);
-        fclose(f);
+        const bool closedOk = (fclose(f) == 0);
 
         // confere se realmente e uma imagem suportada pelo SDL_image (JPEG, PNG ou WebP se habilitado)
         bool valid = false;
-        if (res == CURLE_OK) {
+        if (res == CURLE_OK && closedOk) {
             FILE* r = fopen(tmp.c_str(), "rb");
             if (r) {
                 unsigned char m[12] = {0};
@@ -1958,9 +2018,11 @@ struct Wallpapers {
             bool compact = w->lowMem.load(std::memory_order_relaxed);
             SDL_Surface* s = w->resolve(id, force, compact, outOom);
             SDL_LockMutex(w->mtx);
+            const u64 targetNow = w->cancelTarget.load(std::memory_order_relaxed);
+            const bool aborted = (!s && targetNow != 0 && targetNow != id);
             w->activeId.store(0, std::memory_order_relaxed);
             if (gen == w->genOf(id) && gGen == w->globalGen && !SDL_AtomicGet(&w->quit)) {
-                w->done.push_back({id, gen, gGen, s, outOom});
+                w->done.push_back({id, gen, gGen, s, outOom, aborted});
             } else if (s) {
                 SDL_FreeSurface(s);
             }
@@ -2029,7 +2091,7 @@ struct Wallpapers {
     // Converte no maximo 1 wallpaper por frame (evita engasgos ao passar jogos rapido)
     void poll(SDL_Texture*& cur, SDL_Texture*& prev, u64 curId = 0) {
         if (!mtx) return;
-        DoneEntry r = {0, 0, 0, nullptr, false};
+        DoneEntry r = {0, 0, 0, nullptr, false, false};
         bool has = false;
         SDL_LockMutex(mtx);
         if (!done.empty()) {
@@ -2059,7 +2121,7 @@ struct Wallpapers {
         if (!has) return;
         if (pending == r.id && pendingGen == r.gen && pendingGlobal == r.gGen) pending = 0;
         if (!r.surf) {
-            failedUntil[r.id] = SDL_GetTicks() + (r.retryFast ? 2000u : 8000u);
+            if (!r.aborted) failedUntil[r.id] = SDL_GetTicks() + (r.retryFast ? 2000u : 8000u);
             return;
         }
         int sw = r.surf->w, sh = r.surf->h;
@@ -2748,9 +2810,10 @@ struct Job {
             long code = 0;
             curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
             curl_easy_cleanup(c);
-            fclose(f);
+            const bool closedOk = (fclose(f) == 0);
             if (SDL_AtomicGet(&cancel)) { remove(dest.c_str()); return; }
             if (sink.overflow) { remove(dest.c_str()); error = "Imagem grande demais"; return; }
+            if (!closedOk) { remove(dest.c_str()); error = "Não foi possível salvar no cartão SD"; return; }
             if (res != CURLE_OK || code != 200 || sink.written == 0) {
                 remove(dest.c_str());
                 error = sink.written == 0 ? "Download vazio" : "Falha no download";
@@ -2790,7 +2853,17 @@ struct Job {
         ext = detectImageExt(magic, got);
         if (ext.empty()) { remove(dest.c_str()); error = "Formato de imagem não suportado"; return; }
         int imgW = 0, imgH = 0;
-        if (!readImageDims(dest, imgW, imgH) || imgW < 16 || imgH < 16 || imgW > 8192 || imgH > 8192) {
+        bool dimsOk = readImageDims(dest, imgW, imgH);
+        if (!dimsOk) {
+            SDL_Surface* probe = IMG_Load(dest.c_str());
+            if (probe) {
+                imgW = probe->w;
+                imgH = probe->h;
+                dimsOk = true;
+                SDL_FreeSurface(probe);
+            }
+        }
+        if (!dimsOk || imgW < 16 || imgH < 16 || imgW > 8192 || imgH > 8192) {
             remove(dest.c_str());
             error = "Dimensão ou formato de imagem inválido";
             return;
@@ -2876,7 +2949,13 @@ struct Menu {
 struct App {
     bool running = true;
     bool locked = false;
+    bool unlocking = false;
+    float lockExit = 0.0f;
     float lockHold = 0;   // ignora o botao usado para acordar
+    int transDir = 0;     // 0 = nenhuma, 1 = HOME -> PERFIS, 2 = PERFIS -> HOME
+    float transT = 0.0f;
+    int pendingProfileIdx = -1;
+    float profileEnter = 1.0f;
     bool grid = false;
     int lastGridPage = -1;
     float enter = 0, hx = 0, hy = 0;
@@ -3779,13 +3858,34 @@ static void clampActiveProfile() {
     else if (app.profileSel > maxSel) app.profileSel = maxSel;
 }
 
+static void enterLockState() {
+    app.locked = true;
+    app.unlocking = false;
+    app.lockExit = 0.0f;
+    app.transDir = 0;
+    app.transT = 0.0f;
+    app.lockHold = 0.35f;
+    app.fade = 0.6f;
+}
+
 static void goProfiles() {
     clampActiveProfile();
+    if (app.screen == SCR_HOME && !app.locked && app.transDir == 0) {
+        app.menu.open = false;
+        app.menu.runningModal = false;
+        app.menu.runningId = 0;
+        app.transDir = 1;
+        app.transT = 0.0f;
+        return;
+    }
     app.screen = SCR_PROFILES;
     app.grid = false;
     app.powerFocus = false;
     app.profileSel = app.activeProfile + 1;
-    app.fade = 1.0f;
+    app.profileEnter = 0.0f;
+    app.transDir = 0;
+    app.transT = 0.0f;
+    app.fade = 0.45f;
 }
 
 static void selectGame(int idx) {
@@ -3939,6 +4039,7 @@ struct Logos {
     // protegidos por mtx
     bool quit = false;
     u64 wanted = 0, done = 0, busy = 0;
+    u32 busyGen = 0;
     bool hasDone = false;
     bool doneFailed = false;
     SDL_Surface* surf = nullptr;
@@ -3975,6 +4076,7 @@ struct Logos {
             u32 g = l->genOf(id);
             l->wanted = 0;
             l->busy = id;
+            l->busyGen = g;
             SDL_UnlockMutex(l->mtx);
             std::string p = findMediaFile(std::string(MEDIA_DIR "/") + titleHex(id), "logo");
             SDL_Surface* s = nullptr;
@@ -4032,7 +4134,10 @@ struct Logos {
     void request(u64 id) {
         if (!gAllowHomeArtwork || !thread || !mtx || cache.count(id) || isFailed(id)) return;
         SDL_LockMutex(mtx);
-        if (busy != id && !(hasDone && done == id)) {
+        const u32 curGen = genOf(id);
+        const bool sameInFlight = (busy == id && busyGen == curGen);
+        const bool sameDone = (hasDone && done == id && doneGen == curGen);
+        if (!sameInFlight && !sameDone) {
             wanted = id;
             SDL_CondSignal(cond);
         }
@@ -4306,9 +4411,17 @@ static void runAction(Action a, int arg) {
         case ACT_SET_LAUNCHER: openLauncherSettings(); break;
         case ACT_SESSION_AUDIO:
             if (gIsQlaunch) {
+                const u64 curId = current() ? current()->id : 0;
+                if (heapAvailable() < 24u * 1024 * 1024) {
+                    gWalls.trim(app.bgCur, app.bgPrev, curId, 2u);
+                    gLogos.trim(curId, 2u);
+                }
                 const bool enabled = enableLauncherAudio();
                 openDisplaySettings(sel);
-                app.showToast(enabled ? "Áudio ativo até reiniciar" : "Áudio indisponível nesta sessão");
+                if (!enabled) app.showToast("Áudio indisponível nesta sessão");
+                else if (gAudio.musicOn && !gAudio.music && !gAudio.ambient)
+                    app.showToast("Áudio ativo (efeitos sonoros)");
+                else app.showToast("Áudio ativo até reiniciar");
             }
             break;
         case ACT_SFX:
@@ -4645,14 +4758,14 @@ static void runAction(Action a, int arg) {
             bool wasLocked = app.locked;
             if (!gGameInFront && app.screen == SCR_HOME) {
                 gSleepRequested = true;
-                app.locked = true;
-                app.lockHold = 0.35f;
-                app.fade = 0.6f;
+                enterLockState();
             }
             Result rc = appletStartSleepSequence(true);
             if (R_FAILED(rc)) {
                 gSleepRequested = false;
                 app.locked = wasLocked;
+                app.unlocking = false;
+                app.lockExit = 0.0f;
                 app.showToast(format("Repouso indisponível neste modo (0x%X)", rc));
             }
             break;
@@ -4820,14 +4933,14 @@ static void handleInput(u64 k) {
     bool a = k & HidNpadButton_A, b = k & HidNpadButton_B;
 
     if (app.locked) {
-        if (k && app.lockHold <= 0) {
-            app.locked = false;
-            app.fade = 0.0f;
-            app.unlockAnim = 0.0f;
+        if (!app.unlocking && k && app.lockHold <= 0) {
+            app.unlocking = true;
+            app.lockExit = 0.0f;
             gAudio.play(SFX_SELECT);
         }
         return;
     }
+    if (app.transDir != 0) return;
     if (k & HidNpadButton_Plus) {
         if (!gIsQlaunch) {
             app.running = false;
@@ -5065,10 +5178,9 @@ static void handleInput(u64 k) {
             if (app.profileSel == 0) {
                 addUser();
             } else {
-                app.activeProfile = app.profileSel - 1;
-                app.screen = SCR_HOME;
-                app.fade = 1.0f;
-                setTab(gRecent.empty() && gTheme != 1 ? 0 : -1);
+                app.pendingProfileIdx = app.profileSel - 1;
+                app.transDir = 2;
+                app.transT = 0.0f;
             }
         }
         return;
@@ -5186,7 +5298,47 @@ static void handleInput(u64 k) {
 static void update(float dt) {
     gTime += dt;
     updateParticles(dt);
-    app.fade = std::max(0.0f, app.fade - dt * 1.8f);
+    app.fade = std::max(0.0f, app.fade - dt * 2.2f);
+    if (app.locked && app.unlocking) {
+        app.lockExit = std::min(1.0f, app.lockExit + dt * 3.0f);
+        if (app.lockExit >= 1.0f) {
+            app.locked = false;
+            app.unlocking = false;
+            app.lockExit = 0.0f;
+            app.fade = 0.0f;
+            app.unlockAnim = 0.0f;
+            app.enter = 0.0f;
+        }
+    }
+    if (app.transDir != 0) {
+        const float speed = (app.transDir == 1) ? 3.6f : 4.0f;
+        app.transT = std::min(1.0f, app.transT + dt * speed);
+        if (app.transT >= 1.0f) {
+            const int dir = app.transDir;
+            app.transDir = 0;
+            app.transT = 0.0f;
+            if (dir == 1) {
+                app.screen = SCR_PROFILES;
+                app.grid = false;
+                app.powerFocus = false;
+                app.profileSel = app.activeProfile + 1;
+                app.profileAnim = (float)app.profileSel;
+                app.profileEnter = 0.0f;
+                app.fade = 0.20f;
+            } else if (dir == 2) {
+                app.activeProfile = app.pendingProfileIdx;
+                clampActiveProfile();
+                app.screen = SCR_HOME;
+                app.grid = false;
+                app.focus = FOCUS_GAMES;
+                app.unlockAnim = 0.0f;
+                app.enter = 0.0f;
+                app.fade = 0.16f;
+                setTab(gRecent.empty() && gTheme != 1 ? 0 : -1);
+            }
+        }
+    }
+    app.profileEnter = approachf(app.profileEnter, 1.0f, 6.5f, dt);
     app.unlockAnim = approachf(app.unlockAnim, 1.0f, 5.2f, dt);
     app.toastTime = std::max(0.0f, app.toastTime - dt);
     app.returnTime = std::max(0.0f, app.returnTime - dt);
@@ -5373,6 +5525,12 @@ static void drawHints(const std::vector<std::pair<u16, const char*>>& hints) {
 
 static const u16 GLYPH_A = 0xE0E0, GLYPH_B = 0xE0E1, GLYPH_X = 0xE0E2, GLYPH_Y = 0xE0E3, GLYPH_PLUS = 0xE0EF;
 
+static float easeOutCubic(float t) {
+    float c = clampf(t, 0.0f, 1.0f);
+    float inv = 1.0f - c;
+    return 1.0f - inv * inv * inv;
+}
+
 // ============================================================================
 //  Renderizacao: perfis
 // ============================================================================
@@ -5380,9 +5538,14 @@ static void renderProfiles() {
     drawAtmosphere();
     drawParticles(1.0f);
 
-    drawText("Bem-vindo de volta ao Nintendo Switch", SCREEN_W / 2, 122, 44, WHITE, 1);
-    drawText("Quem está usando este controle?", SCREEN_W / 2, 192, 24, rgba(215, 218, 232, 220), 1);
-    drawText(clockText(), SCREEN_W - 48, 34, 26, WHITE, 2);
+    const float enter = easeOutCubic(app.profileEnter);
+    const float exitE = (app.transDir == 2) ? easeOutCubic(app.transT) : 0.0f;
+    const float vis = clampf(enter * (1.0f - exitE), 0.0f, 1.0f);
+    const float headShift = (1.0f - enter) * -22.0f + exitE * -28.0f;
+
+    drawText("Bem-vindo de volta ao Nintendo Switch", SCREEN_W / 2, 122 + headShift, 44, withAlpha(WHITE, vis), 1);
+    drawText("Quem está usando este controle?", SCREEN_W / 2, 192 + headShift * 0.8f, 24, withAlpha(rgba(215, 218, 232, 220), vis), 1);
+    drawText(clockText(), SCREEN_W - 48, 34, 26, withAlpha(WHITE, vis), 2);
 
     int n = (int)gProfiles.size() + 1;
     const float spacing = 196;
@@ -5396,36 +5559,49 @@ static void renderProfiles() {
         float f = clampf(1.0f - std::fabs(i - app.profileAnim), 0, 1);
         if (app.powerFocus) f *= 0.3f;
         bool sel = i == app.profileSel && !app.powerFocus;
-        float r = lerpf(58, 74, f);
-        float y = 374;
-        if (sel) {
-            glow(x, y, r * 3.6f, r * 3.6f, rgba(150, 180, 255, 70));
+        float stag = clampf((app.profileEnter - i * 0.045f) * 1.45f, 0.0f, 1.0f);
+        float eItem = easeOutCubic(stag);
+        float aItem = sel ? clampf(eItem * (1.0f - exitE * 0.85f), 0.0f, 1.0f)
+                          : clampf(eItem * (1.0f - exitE * 1.15f), 0.0f, 1.0f);
+        float r = lerpf(58, 74, f) * (sel && exitE > 0.0f ? (1.0f + 0.18f * exitE) : (0.86f + 0.14f * eItem));
+        float y = 374 + (1.0f - eItem) * 28.0f + (sel ? 0.0f : exitE * 22.0f);
+        if (sel && exitE > 0.0f) {
+            strokeCircle(x, y, r + 14.0f + exitE * 260.0f, 2.8f, rgba(205, 224, 255, (int)((1.0f - exitE) * 185.0f)));
+            glow(x, y, r * (3.6f + exitE * 2.2f), r * (3.6f + exitE * 2.2f), rgba(165, 198, 255, (int)((1.0f - exitE * 0.4f) * 110.0f)));
+        } else if (sel) {
+            glow(x, y, r * 3.6f, r * 3.6f, rgba(150, 180, 255, (int)(70 * aItem)));
             float pulse = 0.5f + 0.5f * std::sin(gTime * 3.2f);
-            strokeCircle(x, y, r + 8 + pulse * 2, 3.0f, rgba(255, 255, 255, (int)(170 + 85 * pulse)));
+            strokeCircle(x, y, r + 8 + pulse * 2, 3.0f, rgba(255, 255, 255, (int)((170 + 85 * pulse) * aItem)));
         }
         if (i == 0) {
-            fillCircle(x, y, r, rgba(255, 255, 255, sel ? 60 : 30));
-            strokeCircle(x, y, r, 1.5f, rgba(255, 255, 255, 90));
-            fillCircle(x - r * 0.12f, y - r * 0.2f, r * 0.2f, WHITE);
-            fillRounded({x - r * 0.48f, y + r * 0.08f, r * 0.72f, r * 0.36f}, r * 0.18f, WHITE);
-            iconPlus(x + r * 0.42f, y - r * 0.12f, r * 0.16f, WHITE);
+            fillCircle(x, y, r, rgba(255, 255, 255, (int)((sel ? 60 : 30) * aItem)));
+            strokeCircle(x, y, r, 1.5f, rgba(255, 255, 255, (int)(90 * aItem)));
+            fillCircle(x - r * 0.12f, y - r * 0.2f, r * 0.2f, withAlpha(WHITE, aItem));
+            fillRounded({x - r * 0.48f, y + r * 0.08f, r * 0.72f, r * 0.36f}, r * 0.18f, withAlpha(WHITE, aItem));
+            iconPlus(x + r * 0.42f, y - r * 0.12f, r * 0.16f, withAlpha(WHITE, aItem));
         } else {
-            drawAvatar(gProfiles[i - 1], x, y, r, sel ? 1.0f : 0.72f);
-            if (sel) iconPad(x, y - r - 42 + std::sin(gTime * 2.4f) * 3, WHITE);
+            drawAvatar(gProfiles[i - 1], x, y, r, (sel ? 1.0f : 0.72f) * aItem);
+            if (sel && exitE <= 0.01f) iconPad(x, y - r - 42 + std::sin(gTime * 2.4f) * 3, withAlpha(WHITE, aItem));
         }
         std::string name = i == 0 ? "Adicionar Usuário" : ellipsize(gProfiles[i - 1].name, 20, false, 180);
-        drawText(name, x, y + 96, sel ? 22 : 19, sel ? WHITE : rgba(200, 204, 220, 190), 1);
+        drawText(name, x, y + 96, sel ? 22 : 19, withAlpha(sel ? WHITE : rgba(200, 204, 220, 190), aItem), 1);
     }
 
     if (app.powerFocus) {
-        fillCircle(SCREEN_W / 2, 640, 28, WHITE);
-        iconPower(SCREEN_W / 2, 641, DARK);
-        drawText("Energia", SCREEN_W / 2, 676, 18, WHITE, 1);
+        fillCircle(SCREEN_W / 2, 640, 28, withAlpha(WHITE, vis));
+        iconPower(SCREEN_W / 2, 641, withAlpha(DARK, vis));
+        drawText("Energia", SCREEN_W / 2, 676, 18, withAlpha(WHITE, vis), 1);
     } else {
-        fillCircle(SCREEN_W / 2, 640, 28, rgba(255, 255, 255, 26));
-        iconPower(SCREEN_W / 2, 641, rgba(255, 255, 255, 210));
+        fillCircle(SCREEN_W / 2, 640, 28, rgba(255, 255, 255, (int)(26 * vis)));
+        iconPower(SCREEN_W / 2, 641, rgba(255, 255, 255, (int)(210 * vis)));
     }
-    drawHints({{GLYPH_A, "Entrar"}});
+    if (vis > 0.05f) drawHints({{GLYPH_A, "Entrar"}});
+    const float veil = std::max(exitE * 0.55f, app.fade * app.fade);
+    if (veil > 0.005f) {
+        SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(gRen, 4, 8, 18, (Uint8)clampf(veil * 255.0f, 0.0f, 255.0f));
+        SDL_RenderFillRect(gRen, nullptr);
+    }
 }
 
 // ============================================================================
@@ -5451,12 +5627,6 @@ static void createVignette() {
     gVignette = SDL_CreateTextureFromSurface(gRen, s);
     SDL_FreeSurface(s);
     if (gVignette) SDL_SetTextureBlendMode(gVignette, SDL_BLENDMODE_BLEND);
-}
-
-static float easeOutCubic(float t) {
-    float c = clampf(t, 0.0f, 1.0f);
-    float inv = 1.0f - c;
-    return 1.0f - inv * inv * inv;
 }
 
 static bool drawBgLayer(SDL_Texture* t, float alpha, float offset) {
@@ -6147,12 +6317,13 @@ static void renderHome() {
         else
             drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Grade"}});
     }
-    if (gTheme != 1 && !app.grid && app.unlockAnim < 0.995f) {
-        // Animacao suave saindo do modo repouso: veu escuro + onda circular Switch dissolvendo
+    if (app.unlockAnim < 0.995f) {
+        // Animacao suave revelando a home (todos os temas e grade): veu escuro + onda circular dissolvendo
         float u = easeOutCubic(app.unlockAnim);
         float rem = 1.0f - u;
         shade((int)(rem * 195.0f));
-        strokeCircle(SCREEN_W * 0.5f, 342.0f, 102.0f + u * 520.0f, 2.5f, rgba(210, 228, 255, (int)(rem * 140.0f)));
+        if (gTheme != 1 && !app.grid)
+            strokeCircle(SCREEN_W * 0.5f, 342.0f, 102.0f + u * 520.0f, 2.5f, rgba(210, 228, 255, (int)(rem * 140.0f)));
     }
 }
 
@@ -6576,86 +6747,105 @@ static void renderOverlays() {
             shade((int)(255 * a));
         }
     }
+    if (app.transDir == 1) {
+        // Animacao de saida da tela inicial para a selecao de perfis
+        const float u = easeOutCubic(app.transT);
+        SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_BLEND);
+        SDL_SetRenderDrawColor(gRen, 6, 12, 26, (Uint8)clampf(u * 238.0f, 0.0f, 255.0f));
+        SDL_RenderFillRect(gRen, nullptr);
+        strokeCircle(SCREEN_W * 0.5f, SCREEN_H * 0.5f, 90.0f + u * 720.0f, 3.0f, rgba(190, 218, 255, (int)((1.0f - u) * 160.0f)));
+        glow(SCREEN_W * 0.5f, SCREEN_H * 0.5f, 240.0f + u * 640.0f, 240.0f + u * 640.0f, rgba(120, 170, 255, (int)(u * (1.0f - u) * 200.0f)));
+    }
     if (app.fade > 0) shade((int)(app.fade * app.fade * 255));
 }
 
 static void renderLock() {
     float pulse = 0.5f + 0.5f * std::sin(gTime * 2.2f);
+    const float ex = app.unlocking ? easeOutCubic(app.lockExit) : 0.0f;
+    const float rem = 1.0f - ex;
     const Profile* prof = (!gProfiles.empty() && app.activeProfile >= 0 && app.activeProfile < (int)gProfiles.size())
         ? &gProfiles[app.activeProfile] : nullptr;
 
     if (gTheme == 1) {
         // Tema 1 (PS4): fundo Flow conforme gColor, barra superior translúcida,
-        // relógio grande, avatar + nome centralizados e aviso pulsante na base.
+        // relógio grande, avatar + nome centralizados e saida suave para a home.
         drawAtmosphere();
-        drawParticles(0.45f);
-        SDL_SetRenderDrawColor(gRen, 0, 0, 0, 74);
-        SDL_FRect topBar = {0, 0, (float)SCREEN_W, 56.0f};
+        drawParticles(0.45f * (0.4f + 0.6f * rem));
+        SDL_SetRenderDrawColor(gRen, 0, 0, 0, (Uint8)(74 * rem));
+        SDL_FRect topBar = {0, -24.0f * ex, (float)SCREEN_W, 56.0f};
         SDL_RenderFillRectF(gRen, &topBar);
-        hLine(0, SCREEN_W, 56.0f, 1.0f, rgba(255, 255, 255, 38));
-        drawText("Nintendo Switch", 36, 17, 19, rgba(232, 238, 250, 225), 0, false, false);
-        if (gPsmOk) drawText(format("%u%%", cachedBatteryPct()), SCREEN_W - 140, 17, 18, rgba(235, 240, 250, 230), 2, false, false);
-        drawText(clockText(), SCREEN_W - 36, 17, 19, WHITE, 2, false, false);
+        hLine(0, SCREEN_W, 56.0f - 24.0f * ex, 1.0f, rgba(255, 255, 255, (int)(38 * rem)));
+        drawText("Nintendo Switch", 36, 17 - 24.0f * ex, 19, rgba(232, 238, 250, (int)(225 * rem)), 0, false, false);
+        if (gPsmOk) drawText(format("%u%%", cachedBatteryPct()), SCREEN_W - 140, 17 - 24.0f * ex, 18, rgba(235, 240, 250, (int)(230 * rem)), 2, false, false);
+        drawText(clockText(), SCREEN_W - 36, 17 - 24.0f * ex, 19, withAlpha(WHITE, rem), 2, false, false);
 
-        drawText(clockText(), 96, 210, 76, WHITE, 0, true);
-        drawText("Modo de Repouso encerrado", 100, 304, 21, rgba(220, 230, 248, 200), 0, false, false);
+        drawText(clockText(), 96 - 48.0f * ex, 210, 76, withAlpha(WHITE, rem), 0, true);
+        drawText("Modo de Repouso encerrado", 100 - 48.0f * ex, 304, 21, rgba(220, 230, 248, (int)(200 * rem)), 0, false, false);
 
-        float acx = SCREEN_W * 0.5f + 130.0f;
+        float acx = SCREEN_W * 0.5f + 130.0f + 42.0f * ex;
         float acy = 335.0f;
         if (prof) {
-            glow(acx, acy, 200, 200, rgba(255, 255, 255, (int)(32 + 24 * pulse)));
-            strokeCircle(acx, acy, 64.0f, 2.5f, rgba(255, 255, 255, 190));
-            drawAvatar(*prof, acx, acy, 58.0f, 1.0f);
-            drawText(ellipsize(prof->name, 26, true, 360), acx, acy + 78.0f, 26, WHITE, 1, true);
+            glow(acx, acy, 200 + 220 * ex, 200 + 220 * ex, rgba(255, 255, 255, (int)((32 + 24 * pulse) * rem)));
+            strokeCircle(acx, acy, 64.0f + 58.0f * ex, 2.5f, rgba(255, 255, 255, (int)(190 * rem)));
+            drawAvatar(*prof, acx, acy, 58.0f * (1.0f + 0.14f * ex), rem);
+            drawText(ellipsize(prof->name, 26, true, 360), acx, acy + 78.0f + 18.0f * ex, 26, withAlpha(WHITE, rem), 1, true);
         }
 
-        int pa = (int)(165 + 90 * pulse);
-        iconSmallPad(SCREEN_W / 2.0f - 235.0f, 613.0f, rgba(255, 255, 255, pa));
-        drawText("Pressione qualquer botão para continuar", SCREEN_W / 2.0f + 12.0f, 600.0f, 22, rgba(255, 255, 255, pa), 1, false, true);
+        int pa = (int)((165 + 90 * pulse) * rem);
+        iconSmallPad(SCREEN_W / 2.0f - 235.0f, 613.0f + 26.0f * ex, rgba(255, 255, 255, pa));
+        drawText("Pressione qualquer botão para continuar", SCREEN_W / 2.0f + 12.0f, 600.0f + 26.0f * ex, 22, rgba(255, 255, 255, pa), 1, false, true);
     } else {
-        // Tela de despertar estilo PS5 (so aparece ao acordar do repouso) com o simbolo oficial do Nintendo Switch
+        // Tela de despertar estilo PS5 com animacao suave de saida (zoom do emblema + onda de luz)
         drawAtmosphere();
-        drawParticles(0.95f);
+        drawParticles(0.95f * (0.35f + 0.65f * rem));
 
-        // Barra superior minimalista
-        iconJoyConMini(50.0f, 44.0f, 0.95f, rgba(235, 240, 252, 215));
-        drawText("Nintendo Switch", 72.0f, 33.0f, 18, rgba(230, 236, 250, 215), 0, false, false);
-        if (gPsmOk) drawText(format("%u%%", cachedBatteryPct()), SCREEN_W - 132.0f, 33.0f, 18, rgba(225, 232, 248, 210), 2, false, false);
-        drawText(clockText(), SCREEN_W - 48.0f, 30.0f, 24, WHITE, 2, false, false);
+        // Barra superior minimalista sobe e desaparece
+        const float topY = -28.0f * ex;
+        iconJoyConMini(50.0f, 44.0f + topY, 0.95f, rgba(235, 240, 252, (int)(215 * rem)));
+        drawText("Nintendo Switch", 72.0f, 33.0f + topY, 18, rgba(230, 236, 250, (int)(215 * rem)), 0, false, false);
+        if (gPsmOk) drawText(format("%u%%", cachedBatteryPct()), SCREEN_W - 132.0f, 33.0f + topY, 18, rgba(225, 232, 248, (int)(210 * rem)), 2, false, false);
+        drawText(clockText(), SCREEN_W - 48.0f, 30.0f + topY, 24, withAlpha(WHITE, rem), 2, false, false);
 
-        // Anel central estilo PS5 com onda expansiva suave e icone Switch (par de Joy-Cons simetricos)
+        // Anel central estilo PS5 expande com onda expansiva suave ao sair
         const float cx = SCREEN_W / 2.0f, cy = 342.0f;
+        const float sc = 1.0f + 0.34f * ex;
         float ripple = std::fmod(gTime * 0.42f, 1.0f);
-        strokeCircle(cx, cy, 102.0f + ripple * 54.0f, 1.8f, rgba(200, 220, 255, (int)((1.0f - ripple) * 90.0f)));
-        glow(cx, cy, 380, 380, rgba(190, 212, 255, (int)(38 + 38 * pulse)));
-        fillCircle(cx, cy, 102.0f, rgba(14, 18, 32, 130));
-        strokeCircle(cx, cy, 102.0f + 2.5f * pulse, 2.4f, rgba(255, 255, 255, (int)(195 + 55 * pulse)));
+        strokeCircle(cx, cy, 102.0f + ripple * 54.0f, 1.8f, rgba(200, 220, 255, (int)((1.0f - ripple) * 90.0f * rem)));
+        if (ex > 0.0f) {
+            strokeCircle(cx, cy, 102.0f + ex * 660.0f, 3.2f, rgba(210, 232, 255, (int)(rem * 210.0f)));
+            strokeCircle(cx, cy, 102.0f + ex * 400.0f, 2.0f, rgba(160, 200, 255, (int)(rem * 150.0f)));
+        }
+        glow(cx, cy, 380.0f + 420.0f * ex, 380.0f + 420.0f * ex, rgba(190, 212, 255, (int)((38 + 38 * pulse + 90 * ex) * rem)));
+        fillCircle(cx, cy, 102.0f * sc, rgba(14, 18, 32, (int)(130 * rem)));
+        strokeCircle(cx, cy, (102.0f + 2.5f * pulse) * sc, 2.4f, rgba(255, 255, 255, (int)((195 + 55 * pulse) * rem)));
 
-        // Simbolo Nintendo Switch central: metade esquerda vazada com analogico em cima, direita preenchida com analogico embaixo
-        const SDL_Color bgInk = rgba(14, 18, 32, 255);
-        strokeRounded({cx - 50.0f, cy - 54.0f, 44.0f, 108.0f}, 18.0f, 7.5f, WHITE);
-        fillCircle(cx - 28.0f, cy - 22.0f, 9.0f, WHITE);
-        fillRounded({cx + 6.0f, cy - 54.0f, 44.0f, 108.0f}, 18.0f, WHITE);
-        fillCircle(cx + 28.0f, cy + 16.0f, 9.5f, bgInk);
+        // Simbolo Nintendo Switch central escalando suavemente
+        const SDL_Color bgInk = rgba(14, 18, 32, (int)(255 * rem));
+        const SDL_Color fg = rgba(255, 255, 255, (int)(255 * rem));
+        strokeRounded({cx - 50.0f * sc, cy - 54.0f * sc, 44.0f * sc, 108.0f * sc}, 18.0f * sc, 7.5f * sc, fg);
+        fillCircle(cx - 28.0f * sc, cy - 22.0f * sc, 9.0f * sc, fg);
+        fillRounded({cx + 6.0f * sc, cy - 54.0f * sc, 44.0f * sc, 108.0f * sc}, 18.0f * sc, fg);
+        fillCircle(cx + 28.0f * sc, cy + 16.0f * sc, 9.5f * sc, bgInk);
 
-        // Mensagem principal estilo PS5 logo abaixo do simbolo
-        int ta = (int)(205 + 50 * pulse);
-        drawText("Pressione qualquer botão no seu controle.", SCREEN_W / 2.0f, 492.0f, 24, rgba(255, 255, 255, ta), 1, true);
-        drawText("Modo de repouso encerrado", SCREEN_W / 2.0f, 528.0f, 16, rgba(205, 214, 236, 185), 1, false, false);
+        // Mensagem principal e capsula do perfil descem e desaparecem
+        const float botY = 30.0f * ex;
+        int ta = (int)((205 + 50 * pulse) * rem);
+        drawText("Pressione qualquer botão no seu controle.", SCREEN_W / 2.0f, 492.0f + botY, 24, rgba(255, 255, 255, ta), 1, true);
+        drawText("Modo de repouso encerrado", SCREEN_W / 2.0f, 528.0f + botY, 16, rgba(205, 214, 236, (int)(185 * rem)), 1, false, false);
 
-        // Capsula discreta com o perfil ativo na base
         if (prof) {
             std::string pname = ellipsize(prof->name, 17, false, 240);
             float pw = textWidth(pname, 17, false) + 64.0f;
-            SDL_FRect pill = {cx - pw * 0.5f, 586.0f, pw, 42.0f};
-            fillRounded(pill, 21.0f, rgba(20, 24, 38, 175));
-            strokeRounded(pill, 21.0f, 1.0f, rgba(255, 255, 255, 42));
-            drawAvatar(*prof, pill.x + 21.0f, pill.y + 21.0f, 14.5f, 1.0f);
-            fillCircle(pill.x + 31.0f, pill.y + 31.0f, 5.0f, rgba(12, 16, 26, 255));
-            fillCircle(pill.x + 31.0f, pill.y + 31.0f, 3.6f, rgba(64, 224, 120, 255));
-            drawText(pname, pill.x + 44.0f, pill.y + 11.0f, 17, rgba(242, 246, 255, 235), 0, false, false);
+            SDL_FRect pill = {cx - pw * 0.5f, 586.0f + botY, pw, 42.0f};
+            fillRounded(pill, 21.0f, rgba(20, 24, 38, (int)(175 * rem)));
+            strokeRounded(pill, 21.0f, 1.0f, rgba(255, 255, 255, (int)(42 * rem)));
+            drawAvatar(*prof, pill.x + 21.0f, pill.y + 21.0f, 14.5f, rem);
+            fillCircle(pill.x + 31.0f, pill.y + 31.0f, 5.0f, rgba(12, 16, 26, (int)(255 * rem)));
+            fillCircle(pill.x + 31.0f, pill.y + 31.0f, 3.6f, rgba(64, 224, 120, (int)(255 * rem)));
+            drawText(pname, pill.x + 44.0f, pill.y + 11.0f, 17, rgba(242, 246, 255, (int)(235 * rem)), 0, false, false);
         }
     }
+    if (ex > 0.0f) shade((int)(ex * 215.0f));
     if (app.fade > 0) shade((int)(app.fade * app.fade * 255));
 }
 
@@ -6671,9 +6861,7 @@ static void onApplet(AppletHookType hook, void*) {
         // No HOME, bloqueia imediatamente ao retornar de repouso (nao ao abrir jogos).
         if (app.screen == SCR_HOME && (!gIsQlaunch || gSleepRequested)) {
             gSleepRequested = false;
-            app.locked = true;
-            app.lockHold = 0.35f;
-            app.fade = 0.6f;
+            enterLockState();
         }
         gPlayTimeGen++;
         gBatteryNext = 0;
@@ -6686,11 +6874,7 @@ static void onApplet(AppletHookType hook, void*) {
 static void requestSleep() {
     if (!gGameInFront) {
         gSleepRequested = true;
-        if (app.screen == SCR_HOME) {
-            app.locked = true;
-            app.lockHold = 0.35f;
-            app.fade = 0.6f;
-        }
+        if (app.screen == SCR_HOME) enterLockState();
     }
     appletStartSleepSequence(true);
 }
@@ -6710,9 +6894,7 @@ static bool pumpEvents() {
             requestSleep();
         if (msg == 26 && gSleepRequested && app.screen == SCR_HOME) {  // FinishedSleepSequence
             gSleepRequested = false;
-            app.locked = true;
-            app.lockHold = 0.35f;
-            app.fade = 0.6f;
+            enterLockState();
         }
         if (!appletProcessMessage(msg)) return false;
     }
@@ -6731,7 +6913,7 @@ static bool pumpEvents() {
 
 // Estimate allocator headroom, not a guarantee of a contiguous allocation.
 extern "C" { extern char *fake_heap_start, *fake_heap_end; }
-static size_t heapAvailable(const char* stage = nullptr) {
+static size_t heapAvailable(const char* stage) {
     const size_t capacity = (uintptr_t)fake_heap_end - (uintptr_t)fake_heap_start;
     const auto info = mallinfo();
     const size_t used = (size_t)info.uordblks;
@@ -6918,9 +7100,7 @@ int main(int argc, char** argv) {
             if (R_SUCCEEDED(timeGetCurrentTime(TimeType_Default, &rtcNow))) {
                 if (app.screen == SCR_HOME && !(gHasRunningApp && gGameInFront) &&
                     ((rtcNow >= rtcLast + 1 && elapsedSec >= 0.85) || rtcNow >= rtcLast + 2)) {
-                    app.locked = true;
-                    app.lockHold = 0.35f;
-                    app.fade = 0.6f;
+                    enterLockState();
                     gSleepRequested = false;
                     if (gIsQlaunch) gQlaunchNeedForeground = true;
                 }
