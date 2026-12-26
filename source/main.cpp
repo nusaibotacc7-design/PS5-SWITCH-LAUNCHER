@@ -281,7 +281,8 @@ static u32 cachedBatteryPct() {
 static float clampf(float v, float a, float b) { return v < a ? a : (v > b ? b : v); }
 static float lerpf(float a, float b, float t) { return a + (b - a) * t; }
 static float approachf(float cur, float target, float speed, float dt) {
-    return cur + (target - cur) * (1.0f - std::exp(-speed * dt));
+    float next = cur + (target - cur) * (1.0f - std::exp(-speed * dt));
+    return std::fabs(next - target) < 0.002f ? target : next;
 }
 static SDL_Color rgba(int r, int g, int b, int a) {
     SDL_Color c = {(Uint8)r, (Uint8)g, (Uint8)b, (Uint8)a};
@@ -575,16 +576,6 @@ static void readTvSettings() {
     }
 }
 
-static void desiredOutputSize(int& w, int& h) {
-    if (gDocked && (gTvRes == 0 || gTvRes == 1)) {
-        w = 1920;
-        h = 1080;
-    } else {
-        w = 1280;
-        h = 720;
-    }
-}
-
 static void applyDisplayViewport(bool forceFontReload = false) {
     if (!gRen) return;
     int pct = gDocked ? std::max(80, std::min(100, gTvUnderscan)) : 100;
@@ -858,26 +849,67 @@ struct Audio {
                 }
             }
         } else {
-            // Tema 0 (PS5): pad etereo espacial quente e cristalino (Fmaj9 + brilho lento)
-            const float base[5] = {87.31f, 130.81f, 164.81f, 196.00f, 246.94f};
-            const float shim = std::round(523.25f * len) / len;
-            float f[5];
-            for (int k = 0; k < 5; k++) f[k] = std::round(base[k] * len) / len;
-            lpAlpha = clampf(2.0f * PI_F * 760.0f / rate, 0.01f, 0.5f);
+            // Tema 0 (PS5): paisagem sonora cosmica eterea e evolutiva (loop perfeito de 24s)
+            // Progressao suave Fmaj9 -> Cmaj9/E -> Dm11 -> Fmaj9 com coro estereo e brilho cristalino
+            const float ps5Len = 24.0f;
+            frames = (int)(ps5Len * rate);
+            ambientPcm.resize(frames * channels);
+            const float chords[4][5] = {
+                {87.31f, 130.81f, 164.81f, 196.00f, 261.63f},  // Fmaj9
+                {82.41f, 130.81f, 164.81f, 196.00f, 293.66f},  // Cmaj9/E
+                {73.42f, 130.81f, 174.61f, 196.00f, 220.00f},  // Dm11
+                {87.31f, 130.81f, 164.81f, 246.94f, 329.63f}   // Fmaj9#11
+            };
+            const float shimmer[4] = {523.25f, 659.25f, 587.33f, 783.99f};
+            float cf[4][5];
+            float sf[4];
+            for (int m = 0; m < 4; m++) {
+                for (int k = 0; k < 5; k++) cf[m][k] = std::round(chords[m][k] * ps5Len) / ps5Len;
+                sf[m] = std::round(shimmer[m] * ps5Len) / ps5Len;
+            }
+            const float subF = std::round(43.65f * ps5Len) / ps5Len;
+            const float seg = ps5Len / 4.0f;
+            const float twoPiOverLen = 2.0f * PI_F / ps5Len;
             for (int i = 0; i < frames; i++) {
                 float t = (float)i / rate;
-                float sLfo = 0.5f + 0.5f * std::sin(2 * PI_F * t * 1.0f / len);
+                // Filtro passa-baixa que respira suavemente ao longo do loop
+                float breathe = 0.5f + 0.5f * std::sin(twoPiOverLen * t);
+                float cutoff = 560.0f + 290.0f * breathe;
+                float a = clampf(2.0f * PI_F * cutoff / rate, 0.01f, 0.5f);
+                // Pesos suaves de crossfade circular entre os 4 acordes
+                float cw[4];
+                for (int m = 0; m < 4; m++) {
+                    float d = std::fabs(t - (m * seg + seg * 0.5f));
+                    if (d > ps5Len * 0.5f) d = ps5Len - d;
+                    float u = clampf(1.0f - d / (seg * 0.85f), 0.0f, 1.0f);
+                    cw[m] = u * u * (3.0f - 2.0f * u);
+                }
                 for (int c = 0; c < channels; c++) {
+                    float chOff = (c == 1) ? 0.55f : 0.0f;
                     float s = 0.0f;
-                    for (int k = 0; k < 5; k++) {
-                        float lfo = 0.58f + 0.42f * std::sin(2 * PI_F * t * (k + 1) / len + k * 1.4f + c * 1.05f);
-                        float w = 2 * PI_F * f[k] * t + (c == 1 ? 0.08f * k : 0.0f);
-                        s += (std::sin(w) + 0.14f * std::sin(w * 2.0f)) * lfo * (0.048f - k * 0.006f);
+                    // Sub-grave aveludado constante (calor do pad PS5)
+                    float subLfo = 0.72f + 0.28f * std::sin(twoPiOverLen * t + chOff * 0.4f);
+                    s += std::sin(2.0f * PI_F * subF * t) * 0.052f * subLfo;
+                    // Acordes evolutivos estereo com leve batimento de coro
+                    for (int m = 0; m < 4; m++) {
+                        if (cw[m] <= 0.001f) continue;
+                        float pad = 0.0f;
+                        for (int k = 0; k < 5; k++) {
+                            float slow = 0.62f + 0.38f * std::sin(twoPiOverLen * (k + 1) * t + k * 1.3f + c * 1.15f);
+                            float det = (c == 1 ? 1.0f : -1.0f) * (1.0f / ps5Len) * (k == 0 ? 0.0f : 1.0f);
+                            float w = 2.0f * PI_F * (cf[m][k] + det) * t + chOff * k * 0.7f;
+                            float voice = std::sin(w) + 0.16f * std::sin(w * 2.0f + 0.4f);
+                            pad += voice * slow * (0.040f - k * 0.0045f);
+                        }
+                        // Brilho cristalino bem sutil acima do acorde
+                        float shimEnv = 0.5f + 0.5f * std::sin(twoPiOverLen * 2.0f * t + m * 1.57f + c * 0.9f);
+                        float shimW = 2.0f * PI_F * sf[m] * t + chOff;
+                        pad += std::sin(shimW) * (0.006f + 0.011f * shimEnv * shimEnv);
+                        s += pad * cw[m];
                     }
-                    s += std::sin(2 * PI_F * shim * t + c * 0.3f) * (0.008f + 0.010f * sLfo);
                     int ch = c < 2 ? c : 0;
-                    lp[ch] += (s - lp[ch]) * lpAlpha;
-                    ambientPcm[i * channels + c] = (Sint16)(clampf(lp[ch] * 2.2f, -1, 1) * 32000);
+                    lp[ch] += (s - lp[ch]) * a;
+                    ambientPcm[i * channels + c] = (Sint16)(clampf(lp[ch] * 2.35f, -1.0f, 1.0f) * 32000);
                 }
             }
         }
@@ -935,27 +967,29 @@ struct Audio {
                       {Note(587.33f, 783.99f, 0.0f, 0.12f, 0.14f, 22.0f, 0.008f, 0.08f, 0.12f)},
                       2400.0f, 0.030f, 0.12f, true);
         } else if (s16) {
-            // Timbre PS5 refinado: aveludado, grave-medio limpo, chime armonico suave
+            // Timbre PS5 renovado: toque cristalino-aveludado e leve ao navegar
             if (!chunk[SFX_MOVE])
-                synth(pcm[SFX_MOVE], 0.058f,
-                      {Note(460.0f, 305.0f, 0.0f, 0.044f, 0.17f, 62.0f, 0.003f, 0.07f, 0.05f)},
-                      1450.0f, 0.012f, 0.05f, false);
+                synth(pcm[SFX_MOVE], 0.046f,
+                      {Note(587.33f, 392.00f, 0.000f, 0.036f, 0.18f, 76.0f, 0.0018f, 0.06f, 0.04f),
+                       Note(1174.66f, 880.00f, 0.000f, 0.022f, 0.055f, 115.0f, 0.0015f, 0.02f, 0.0f)},
+                      2400.0f, 0.010f, 0.05f, false);
             if (!chunk[SFX_SELECT])
-                synth(pcm[SFX_SELECT], 0.56f,
-                      {Note(392.00f, 392.00f, 0.000f, 0.44f, 0.14f, 7.8f, 0.007f, 0.14f, 0.10f),
-                       Note(493.88f, 493.88f, 0.016f, 0.42f, 0.11f, 8.6f, 0.008f, 0.11f, 0.06f),
-                       Note(587.33f, 587.33f, 0.032f, 0.44f, 0.10f, 9.2f, 0.009f, 0.09f, 0.04f),
-                       Note(783.99f, 783.99f, 0.052f, 0.46f, 0.075f, 9.8f, 0.011f, 0.05f, 0.0f)},
-                      2250.0f, 0.055f, 0.22f, true);
+                synth(pcm[SFX_SELECT], 0.58f,
+                      {Note(392.00f, 392.00f, 0.000f, 0.46f, 0.13f, 7.2f, 0.006f, 0.12f, 0.08f),
+                       Note(493.88f, 493.88f, 0.018f, 0.44f, 0.105f, 8.0f, 0.007f, 0.09f, 0.05f),
+                       Note(587.33f, 587.33f, 0.036f, 0.46f, 0.095f, 8.5f, 0.008f, 0.07f, 0.04f),
+                       Note(783.99f, 783.99f, 0.056f, 0.48f, 0.072f, 9.2f, 0.010f, 0.04f, 0.0f)},
+                      2450.0f, 0.060f, 0.24f, true);
             if (!chunk[SFX_BACK])
-                synth(pcm[SFX_BACK], 0.18f,
-                      {Note(330.0f, 196.0f, 0.0f, 0.145f, 0.21f, 24.0f, 0.004f, 0.08f, 0.05f)},
-                      1050.0f, 0.025f, 0.10f, false);
+                synth(pcm[SFX_BACK], 0.20f,
+                      {Note(329.63f, 220.00f, 0.000f, 0.145f, 0.18f, 22.0f, 0.004f, 0.07f, 0.04f),
+                       Note(261.63f, 174.61f, 0.022f, 0.155f, 0.11f, 24.0f, 0.005f, 0.04f, 0.0f)},
+                      1150.0f, 0.026f, 0.10f, false);
             if (!chunk[SFX_TAB])
-                synth(pcm[SFX_TAB], 0.24f,
-                      {Note(392.0f, 587.33f, 0.000f, 0.16f, 0.12f, 17.0f, 0.012f, 0.09f, 0.22f),
-                       Note(783.99f, 880.0f, 0.022f, 0.18f, 0.055f, 19.0f, 0.014f, 0.04f, 0.0f)},
-                      1950.0f, 0.040f, 0.16f, true);
+                synth(pcm[SFX_TAB], 0.26f,
+                      {Note(293.66f, 440.00f, 0.000f, 0.16f, 0.12f, 16.0f, 0.010f, 0.08f, 0.26f),
+                       Note(587.33f, 880.00f, 0.020f, 0.19f, 0.060f, 18.0f, 0.012f, 0.04f, 0.0f)},
+                      2100.0f, 0.042f, 0.18f, true);
         }
         if (s16) {
             for (int i = 0; i < SFX_COUNT; i++)
@@ -1288,7 +1322,7 @@ static void loadIcon(Item& it, SDL_Surface* original = nullptr) {
             icon = loadSurfaceFromMem(ctl->icon, std::min((size_t)(size - sizeof(ctl->nacp)), sizeof(ctl->icon)));
         std::free(ctl);
     }
-    icon = shrink(icon, gOutW >= 1920 ? 384 : 256);
+    icon = shrink(icon, 256);
     if (icon) {
         it.icon = textureFromSurface(icon);
         if (it.icon) SDL_QueryTexture(it.icon, nullptr, nullptr, &it.iconW, &it.iconH);
@@ -1606,11 +1640,7 @@ struct Wallpapers {
 
     bool download(u64 id, const std::string& dest) {
         if (!netReady || (id >> 56) == 0xFF) return false;  // homebrew nao tem arte online automatica
-        std::string hex = titleHex(id);
-        if (SDL_AtomicGet(&gTargetWallW) >= 1920) {
-            if (downloadUrl("https://tinfoil.media/ti/" + hex + "/1920/1080/", dest)) return true;
-        }
-        return downloadUrl("https://tinfoil.media/ti/" + hex + "/1280/720/", dest);
+        return downloadUrl("https://tinfoil.media/ti/" + titleHex(id) + "/1280/720/", dest);
     }
 
     static SDL_Surface* loadScaled(const std::string& path) {
@@ -1633,10 +1663,8 @@ struct Wallpapers {
         }
         if (crop.x + crop.w > conv->w) crop.w = conv->w - crop.x;
         if (crop.y + crop.h > conv->h) crop.h = conv->h - crop.y;
-        const int maxW = std::max(SCREEN_W, SDL_AtomicGet(&gTargetWallW));
-        const int maxH = std::max(SCREEN_H, SDL_AtomicGet(&gTargetWallH));
-        const int outW = std::max(1, std::min(crop.w, maxW));
-        const int outH = std::max(1, std::min(crop.h, maxH));
+        const int outW = std::max(1, std::min(crop.w, SCREEN_W));
+        const int outH = std::max(1, std::min(crop.h, SCREEN_H));
         if (crop.x == 0 && crop.y == 0 && outW == conv->w && outH == conv->h) return conv;
         SDL_Surface* out = SDL_CreateRGBSurfaceWithFormat(0, outW, outH, 32, SDL_PIXELFORMAT_RGBA32);
         if (!out) {
@@ -2504,13 +2532,13 @@ enum Action {
     ACT_THEME, ACT_COLOR, ACT_LOGO,
     ACT_SET_MAIN, ACT_SET_NET, ACT_SET_BT, ACT_SET_DATA, ACT_SET_DATA_APP, ACT_APP_DEL_ASK, ACT_APP_DEL_DO,
     ACT_SAVE_DEL_ASK1, ACT_SAVE_DEL_ASK2, ACT_SAVE_DEL_DO,
-    ACT_SET_DISPLAY, ACT_SET_USERS, ACT_SET_SYS, ACT_SET_LAUNCHER,
+    ACT_SET_DISPLAY, ACT_SET_TV, ACT_SET_USERS, ACT_SET_SYS, ACT_SET_LAUNCHER,
     ACT_QHOME_ASK, ACT_QHOME_DO, ACT_APP_RESUME, ACT_APP_CLOSE, ACT_SESSION_AUDIO, ACT_SCREEN_SIZE
 };
 
 enum SettingsPage {
     SET_NONE = 0, SET_MAIN, SET_NET, SET_BT, SET_DATA, SET_DATA_APP,
-    SET_DISPLAY, SET_USERS, SET_USER_DETAIL, SET_SYS, SET_LAUNCHER
+    SET_DISPLAY, SET_TV, SET_USERS, SET_USER_DETAIL, SET_SYS, SET_LAUNCHER
 };
 
 struct MenuItem {
@@ -3075,10 +3103,6 @@ static void openDisplaySettings(int sel = 0) {
         }
         setsysGetColorSetId(&sysTheme);
     }
-    std::string activeMode = gDocked
-        ? format("Dock %dx%d", gOutW, gOutH)
-        : format("Portátil %dx%d", gOutW, gOutH);
-
     std::vector<MenuItem> items = {
         {format("Brilho da tela: %d%%", brightPct), ACT_BRIGHTNESS, 0, brightPct},
         {autoB ? "Brilho automático: Ligado" : "Brilho automático: Desligado", ACT_AUTOBRIGHT},
@@ -3086,7 +3110,7 @@ static void openDisplaySettings(int sel = 0) {
         {gAudio.sfxOn ? "Efeitos sonoros: Ligados" : "Efeitos sonoros: Desligados", ACT_SFX},
         {gAudio.musicOn ? "Música ambiente: Ligada" : "Música ambiente: Desligada", ACT_MUSIC},
         {format("Volume da música: %d%%", gAudio.musicVolPct), ACT_MUSIC_VOL, 0, gAudio.musicVolPct},
-        {std::string("Resolução da TV (Modo Dock): ") + tvResNames[tvResIdx] + "  [" + activeMode + "]", ACT_TV_RES},
+        {std::string("Resolução do modo TV  [") + tvResNames[tvResIdx] + "]", ACT_SET_TV},
         {format("Tamanho da tela (TV): %d%%", tvUnderscan), ACT_SCREEN_SIZE},
         {format("Vibração dos controles: %d%%", vibPct), ACT_VIBRATION, 0, vibPct},
         {std::string("Suspensão (Portátil): ") + hhPlans[hhIdx], ACT_SLEEP_HH},
@@ -3098,7 +3122,24 @@ static void openDisplaySettings(int sel = 0) {
     if (paused) items.insert(items.begin()+2, MenuItem{"Ativar áudio nesta sessão", ACT_SESSION_AUDIO});
     openFullMenu(SET_DISPLAY, "Tela e Som", {
         paused ? "Áudio do launcher pausado. As preferências estão salvas." :
-                 "Resolução e tamanho da tela salvam direto no sistema (setsys) e ajustam o launcher em tempo real."
+                 "Ajustes de brilho, áudio e saída de TV salvos direto no sistema (setsys)."
+    }, items, sel);
+}
+
+static void openTvSettings(int sel = 0) {
+    readTvSettings();
+    const char* tvResNames[4] = {"Automático", "1080p", "720p", "480p"};
+    int tvResIdx = std::max(0, std::min(3, gTvRes));
+    int tvUnderscan = std::max(80, std::min(100, gTvUnderscan));
+    std::string modeStr = gDocked ? "Modo Dock (TV) ativo" : "Modo Portátil ativo";
+    std::vector<MenuItem> items = {
+        {std::string("Resolução da TV (sistema): ") + tvResNames[tvResIdx], ACT_TV_RES},
+        {format("Tamanho da tela (TV): %d%%", tvUnderscan), ACT_SCREEN_SIZE},
+        {"Voltar", ACT_SET_DISPLAY}
+    };
+    openFullMenu(SET_TV, "Resolução do modo TV", {
+        modeStr + " • A launcher permanece em 1280x720 estável para não afetar capas, logos e fundos.",
+        "As alterações são gravadas direto no serviço de TV oficial do qlaunch/sistema (setsys)."
     }, items, sel);
 }
 
@@ -3255,6 +3296,7 @@ static void setGrid(bool on) {
 static void ensureSaveData(u64 appId, u64 owner, AccountUid uid, FsSaveDataType type,
                            FsSaveDataSpaceId space, u64 size, u64 journal) {
     if (size == 0) return;
+    if (type == FsSaveDataType_Account && !accountUidIsValid(&uid)) return;
     FsSaveDataAttribute attr = {};
     attr.application_id = appId;
     attr.uid = uid;
@@ -3270,26 +3312,46 @@ static void ensureSaveData(u64 appId, u64 owner, AccountUid uid, FsSaveDataType 
     info.journal_size = (s64)journal;
     info.available_size = 0x4000;
     info.owner_id = type == FsSaveDataType_Bcat ? 0x010000000000000CULL : owner;
+    info.flags = 0;
     info.save_data_space_id = (u8)space;
     FsSaveDataMetaInfo meta = {};
-    meta.size = type == FsSaveDataType_Bcat ? 0 : 0x40060;
-    meta.type = type == FsSaveDataType_Bcat ? FsSaveDataMetaType_None : FsSaveDataMetaType_Thumbnail;
+    if (type == FsSaveDataType_Account) {
+        meta.size = 0x40060;
+        meta.type = FsSaveDataMetaType_Thumbnail;
+    } else {
+        meta.size = 0;
+        meta.type = FsSaveDataMetaType_None;
+    }
     Result rc = fsCreateSaveDataFileSystem(&attr, &info, &meta);
     if (R_FAILED(rc)) traceResult("create save", rc);
 }
 
-static void ensureAllSaveData(u64 appId, AccountUid uid) {
-    if (!gNsOk) return;
+// Retorna nacp.startup_user_account (0 = jogo gerencia o perfil internamente, ex: FC 26)
+static u8 ensureAllSaveData(u64 appId, AccountUid activeUid) {
+    if (!gNsOk) return 1;
+    u8 startupUserAccount = 1;
     NsApplicationControlData* ctl = (NsApplicationControlData*)std::malloc(sizeof(NsApplicationControlData));
-    if (!ctl) return;
+    if (!ctl) return startupUserAccount;
     u64 size = 0;
     if (R_SUCCEEDED(nsGetApplicationControlData(NsApplicationControlSource_Storage, appId, ctl, sizeof(*ctl), &size)) &&
         size >= sizeof(ctl->nacp)) {
         const NacpStruct& n = ctl->nacp;
+        startupUserAccount = n.startup_user_account;
         const AccountUid none = {};
-        if (accountUidIsValid(&uid))
-            ensureSaveData(appId, n.save_data_owner_id, uid, FsSaveDataType_Account, FsSaveDataSpaceId_User,
-                           n.user_account_save_data_size, n.user_account_save_data_journal_size);
+        if (n.user_account_save_data_size > 0) {
+            if (accountUidIsValid(&activeUid))
+                ensureSaveData(appId, n.save_data_owner_id, activeUid, FsSaveDataType_Account, FsSaveDataSpaceId_User,
+                               n.user_account_save_data_size, n.user_account_save_data_journal_size);
+            // Jogos que abrem seletor de perfil interno (ex: FC 26) podem escolher qualquer usuario;
+            // garante que todos os perfis tenham save valido para evitar loop de selecao.
+            for (const auto& p : gProfiles) {
+                if (accountUidIsValid(&p.uid) &&
+                    std::memcmp(&p.uid, &activeUid, sizeof(AccountUid)) != 0) {
+                    ensureSaveData(appId, n.save_data_owner_id, p.uid, FsSaveDataType_Account, FsSaveDataSpaceId_User,
+                                   n.user_account_save_data_size, n.user_account_save_data_journal_size);
+                }
+            }
+        }
         ensureSaveData(appId, n.save_data_owner_id, none, FsSaveDataType_Device, FsSaveDataSpaceId_User,
                        n.device_save_data_size, n.device_save_data_journal_size);
         ensureSaveData(appId, n.save_data_owner_id, none, FsSaveDataType_Temporary, FsSaveDataSpaceId_Temporary,
@@ -3300,15 +3362,16 @@ static void ensureAllSaveData(u64 appId, AccountUid uid) {
                        n.bcat_delivery_cache_storage_size, 0x200000);
     }
     std::free(ctl);
+    return startupUserAccount;
 }
 
-// Informa ao jogo qual usuario foi escolhido (senao muitos jogos nao abrem).
-static Result pushSelectedUser(AccountUid uid) {
-    struct { u32 magic; u8 selected; u8 pad[3]; AccountUid uid; u8 unused[0x70]; } arg = {};
+// Informa ao jogo qual usuario foi escolhido (ou selected=0 quando o jogo gerencia a escolha via psel).
+static Result pushSelectedUser(AccountUid uid, bool selected) {
+    struct { u32 magic; u32 is_account_selected; AccountUid uid; u8 unused[0x70]; } arg = {};
     static_assert(sizeof(arg) == 0x88, "PreselectedUser");
     arg.magic = 0xC79497CA;
-    arg.selected = 1;
-    arg.uid = uid;
+    arg.is_account_selected = selected ? 1u : 0u;
+    if (selected) arg.uid = uid;
     AppletStorage st;
     Result rc = appletCreateStorage(&st, sizeof(arg));
     if (R_FAILED(rc)) return rc;
@@ -3335,14 +3398,13 @@ static Result prepareApp(u64 appId) {
     if (app.activeProfile >= 0 && app.activeProfile < (int)gProfiles.size())
         uid = gProfiles[app.activeProfile].uid;
     nsTouchApplication(appId);
-    ensureAllSaveData(appId, uid);
+    const u8 startupUserAccount = ensureAllSaveData(appId, uid);
     Result rc = appletCreateApplication(&gRunningApp, appId);
     if (R_FAILED(rc)) return rc;
     gLaunchPrepared = true;
-    if (accountUidIsValid(&uid)) {
-        Result user = pushSelectedUser(uid);
-        if (R_FAILED(user)) traceResult("preselected user", user);
-    }
+    const bool preselect = (startupUserAccount != 0) && accountUidIsValid(&uid);
+    Result user = pushSelectedUser(uid, preselect);
+    if (R_FAILED(user)) traceResult("preselected user", user);
     return 0;
 }
 
@@ -3593,7 +3655,7 @@ struct Logos {
                 struct stat st{};
                 const size_t maxBytes = gIsQlaunch ? (8u * 1024 * 1024) : (16u * 1024 * 1024);
                 if (stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && (size_t)st.st_size <= maxBytes)
-                    s = shrink(IMG_Load(p.c_str()), SDL_AtomicGet(&gTargetWallW) >= 1920 ? 640 : 420);
+                    s = shrink(IMG_Load(p.c_str()), 420);
             }
             SDL_LockMutex(l->mtx);
             l->busy = 0;
@@ -3851,6 +3913,7 @@ static void runAction(Action a, int arg) {
         case ACT_SET_DATA: openDataSettings(); break;
         case ACT_SET_DATA_APP: openDataAppSettings(arg); break;
         case ACT_SET_DISPLAY: openDisplaySettings(); break;
+        case ACT_SET_TV: openTvSettings(); break;
         case ACT_SET_USERS: openUsersSettings(); break;
         case ACT_USER_DETAIL: openUserDetail(arg); break;
         case ACT_SET_SYS: openSysSettings(); break;
@@ -3881,7 +3944,7 @@ static void runAction(Action a, int arg) {
             break;
         }
         case ACT_TV_RES: {
-            if (!gSetSysOk) { app.showToast("Serviço setsys indisponível"); openDisplaySettings(sel); break; }
+            if (!gSetSysOk) { app.showToast("Serviço setsys indisponível"); openTvSettings(sel); break; }
             SetSysTvSettings tvs;
             std::memset(&tvs, 0, sizeof(tvs));
             Result rc = setsysGetTvSettings(&tvs);
@@ -3893,13 +3956,11 @@ static void runAction(Action a, int arg) {
                 rc = setsysSetTvSettings(&tvs);
                 if (R_SUCCEEDED(rc)) {
                     gTvRes = next;
-                    gDocked = (appletGetOperationMode() == AppletOperationMode_Console);
-                    gDisplayDirty = true;
-                    app.showToast(std::string("Resolução da TV: ") + names[next]);
+                    app.showToast(std::string("Resolução da TV salva no sistema: ") + names[next]);
                 }
             }
             if (R_FAILED(rc)) app.showToast(format("Sem permissão p/ resolução TV (0x%X)", rc));
-            openDisplaySettings(sel);
+            openTvSettings(sel);
             break;
         }
         case ACT_SCREEN_SIZE: {
@@ -4433,13 +4494,15 @@ static void handleInput(u64 k) {
                 gAudio.play(SFX_BACK);
             }
             app.screenSizeOpen = false;
-            openDisplaySettings(app.menu.sel);
+            if (app.menu.page == SET_TV) openTvSettings(app.menu.sel);
+            else openDisplaySettings(app.menu.sel);
         } else if (b) {
             readTvSettings();
             applyDisplayViewport(true);
             app.screenSizeOpen = false;
             gAudio.play(SFX_BACK);
-            openDisplaySettings(app.menu.sel);
+            if (app.menu.page == SET_TV) openTvSettings(app.menu.sel);
+            else openDisplaySettings(app.menu.sel);
         }
         return;
     }
@@ -4523,6 +4586,7 @@ static void handleInput(u64 k) {
                 case SET_NET: case SET_BT: case SET_DATA: case SET_DISPLAY: case SET_USERS: case SET_SYS: case SET_LAUNCHER:
                     openSettings();
                     break;
+                case SET_TV: openDisplaySettings(); break;
                 case SET_DATA_APP: openDataSettings(); break;
                 case SET_USER_DETAIL: openUsersSettings(); break;
                 default:
@@ -4831,9 +4895,12 @@ static void update(float dt) {
     pollJob();
     Item* g = current();
     if (g) app.selTime += dt;
-    // Adia upload/descarte de texturas e leitura em SD enquanto o usuario rola rapido
-    if (gAllowHomeArtwork && app.selTime >= 0.16f) gLogos.poll(g ? g->id : 0);
-    if (app.screen == SCR_HOME && gTheme != 1 && !app.grid && g && app.selTime > 0.22f) {
+    const bool scrolling = (std::fabs(app.gameAnim - (float)app.game) > 0.025f) ||
+                           (app.grid && (std::fabs(app.hx - (float)(app.game % 18 % 6)) > 0.04f ||
+                                         std::fabs(app.hy - (float)(app.game % 18 / 6)) > 0.04f));
+    // Adia upload/descarte de texturas e leitura em SD enquanto a animacao de rolagem esta acontecendo
+    if (gAllowHomeArtwork && !scrolling && app.selTime >= 0.16f) gLogos.poll(g ? g->id : 0);
+    if (app.screen == SCR_HOME && gTheme != 1 && !app.grid && g && !scrolling && app.selTime > 0.24f) {
         // carrega o logo atual e depois os vizinhos, um de cada vez
         const int order[3] = {app.game, app.game + 1, app.game - 1};
         for (int i : order) {
@@ -4845,13 +4912,13 @@ static void update(float dt) {
             }
         }
     }
-    if (gAllowHomeArtwork && (app.selTime >= 0.14f || !app.bgCur))
+    if (gAllowHomeArtwork && (!app.bgCur || (!scrolling && app.selTime >= 0.16f)))
         gWalls.poll(app.bgCur, app.bgPrev, g ? g->id : 0);
     SDL_Texture* want = nullptr;
     if (g) {
-        // espera a selecao estabilizar antes de buscar (ou recarrega rapido quando nao ha fundo)
-        if (app.screen == SCR_HOME && gTheme != 1 &&
-            (app.selTime > 0.35f || (!gWalls.get(g->id) && gWalls.pending != g->id && app.selTime > 0.12f)))
+        // solicita o wallpaper apos a selecao assentar para manter 60 FPS constantes na rolagem
+        if (app.screen == SCR_HOME && gTheme != 1 && !scrolling &&
+            (app.selTime > 0.28f || (!gWalls.get(g->id) && gWalls.pending != g->id && app.selTime > 0.10f)))
             gWalls.request(g->id);
         want = gWalls.get(g->id);
         if (!want) {
@@ -5197,22 +5264,25 @@ static void renderCard(SDL_FRect r, bool focused, const std::string& title) {
     if (!title.empty()) drawText(title, r.x + 20, r.y + 18, 17, rgba(228, 232, 244, 230), 0, true);
 }
 
-// tempo de jogo do item selecionado (consulta guardada em cache)
+// tempo de jogo do item selecionado (cache completo por sessao/geracao para zero lag no scroll)
 static std::string playTime(const Item& g) {
-    static u64 last = 0;
     static u32 lastGen = 0;
-    static std::string text;
+    static std::unordered_map<u64, std::string> cache;
     if (!gPdmOk || g.kind != K_GAME) return "";
-    if (g.id == last && gPlayTimeGen == lastGen) return text;
-    last = g.id;
-    lastGen = gPlayTimeGen;
-    text.clear();
+    if (gPlayTimeGen != lastGen) {
+        cache.clear();
+        lastGen = gPlayTimeGen;
+    }
+    auto it = cache.find(g.id);
+    if (it != cache.end()) return it->second;
+    std::string text;
     PdmPlayStatistics st;
     if (R_SUCCEEDED(pdmqryQueryPlayStatisticsByApplicationId(g.id, false, &st))) {
         u64 min = st.playtime / 60000000000ULL;
         if (min >= 60) text = format("%" PRIu64 " h jogadas", (uint64_t)(min / 60));
         else if (min > 0) text = format("%" PRIu64 " min jogados", (uint64_t)min);
     }
+    cache[g.id] = text;
     return text;
 }
 
@@ -5295,7 +5365,8 @@ static void renderDetails() {
         fillCircle(more.x + more.w / 2 + i * 11, more.y + more.h / 2, 3.2f, fm ? rgba(16, 18, 28, (int)(255 * wake)) : rgba(255, 255, 255, (int)(240 * wake)));
 
     // Badge compacto de horas jogadas no canto inferior direito (SEM contorno)
-    std::string pt = app.selTime > 0.25f ? playTime(g) : "";
+    const bool settled = (std::fabs(app.gameAnim - (float)app.game) <= 0.025f) && app.selTime > 0.30f;
+    std::string pt = settled ? playTime(g) : "";
     std::string ptShort = compactPlayTime(pt);
     if (!ptShort.empty()) {
         float tw = textWidth(ptShort, 16, true);
@@ -5864,7 +5935,7 @@ static void renderOverlays() {
             switch (act) {
                 case ACT_SFX: case ACT_VOLUME: iconSpeaker(ix, iy, c, !gAudio.sfxOn && act == ACT_SFX); break;
                 case ACT_MUSIC: case ACT_MUSIC_VOL: iconMusicNote(ix, iy, c); break;
-                case ACT_THEME: case ACT_COLOR: case ACT_SYS_THEME: case ACT_SET_LAUNCHER: case ACT_TV_RES: iconCube(ix, iy, c); break;
+                case ACT_THEME: case ACT_COLOR: case ACT_SYS_THEME: case ACT_SET_LAUNCHER: case ACT_SET_TV: case ACT_TV_RES: iconCube(ix, iy, c); break;
                 case ACT_BRIGHTNESS: case ACT_AUTOBRIGHT: case ACT_SET_DISPLAY: case ACT_SCREEN_SIZE: iconSun(ix, iy, c); break;
                 case ACT_CONTROLLERS: case ACT_VIBRATION: iconSmallPad(ix, iy, c); break;
                 case ACT_NET: case ACT_SET_NET: case ACT_AIRPLANE: case ACT_WIFI_MANUAL: case ACT_WIFI_APPLET: iconWifi(ix, iy, c); break;
@@ -6279,93 +6350,18 @@ static void loadingScreen(int count) {
     if (!pumpEvents()) app.running = false;
 }
 
-static void clearRendererAssets() {
-    clearFontCaches();
-    for (auto& t : gGlyphs)
-        if (t.second) SDL_DestroyTexture(t.second);
-    gGlyphs.clear();
-    if (gGlow) { SDL_DestroyTexture(gGlow); gGlow = nullptr; }
-    if (gVignette) { SDL_DestroyTexture(gVignette); gVignette = nullptr; }
-    if (app.albumTex) { SDL_DestroyTexture(app.albumTex); app.albumTex = nullptr; }
-    freeArt();
-    gWalls.clearMemory(app.bgCur, app.bgPrev);
-    gLogos.clearMemory();
-    app.bgCur = app.bgPrev = nullptr;
-    for (auto& g : gItems) dropIcon(g);
-    for (auto& p : gProfiles) {
-        if (p.avatar) { SDL_DestroyTexture(p.avatar); p.avatar = nullptr; }
-    }
-}
-
+// Atualiza apenas modo/viewport (underscan) sem destruir o renderer nem limpar capas, logos e fundos.
 static bool applyDisplayModeIfNeeded() {
     if (!gDisplayDirty) return false;
     gDisplayDirty = false;
     bool wasDocked = gDocked;
     readTvSettings();
-    int tw = 1280, th = 720;
-    desiredOutputSize(tw, th);
-    if (tw >= 1920 && gIsQlaunch && heapAvailable() < 48u * 1024 * 1024) {
-        tw = 1280;
-        th = 720;
-        if (gDocked && (gTvRes == 0 || gTvRes == 1))
-            app.showToast("Memória insuficiente para 1080p nesta sessão");
+    applyDisplayViewport();
+    if (wasDocked != gDocked && app.menu.open && (app.menu.page == SET_DISPLAY || app.menu.page == SET_TV)) {
+        if (app.menu.page == SET_TV) openTvSettings(app.menu.sel);
+        else openDisplaySettings(app.menu.sel);
     }
-    if (tw == gOutW && th == gOutH) {
-        applyDisplayViewport();
-        if (wasDocked != gDocked && app.menu.open && app.menu.page == SET_DISPLAY)
-            openDisplaySettings(app.menu.sel);
-        return false;
-    }
-    int oldW = gOutW, oldH = gOutH;
-    clearRendererAssets();
-    if (gRen) { SDL_DestroyRenderer(gRen); gRen = nullptr; }
-    if (gWindow) { SDL_DestroyWindow(gWindow); gWindow = nullptr; }
-    gWindow = SDL_CreateWindow("PS5Launcher", 0, 0, tw, th, SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN);
-    if (gWindow) gRen = SDL_CreateRenderer(gWindow, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-    if (!gRen) {
-        if (gWindow) { SDL_DestroyWindow(gWindow); gWindow = nullptr; }
-        tw = 1280; th = 720;
-        gWindow = SDL_CreateWindow("PS5Launcher", 0, 0, tw, th, SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN);
-        if (gWindow) gRen = SDL_CreateRenderer(gWindow, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-        if (gWindow && !gRen) gRen = SDL_CreateRenderer(gWindow, -1, SDL_RENDERER_SOFTWARE);
-    }
-    if (!gRen) return false;
-    int rw = tw, rh = th;
-    if (SDL_GetRendererOutputSize(gRen, &rw, &rh) == 0 && rw > 0 && rh > 0) {
-        gOutW = rw;
-        gOutH = rh;
-    } else {
-        gOutW = tw;
-        gOutH = th;
-    }
-    SDL_AtomicSet(&gTargetWallW, gOutW);
-    SDL_AtomicSet(&gTargetWallH, gOutH);
-    SDL_SetRenderDrawBlendMode(gRen, SDL_BLENDMODE_BLEND);
-    applyDisplayViewport(true);
-    createGlow();
-    createVignette();
-    loadProfiles();
-    clampActiveProfile();
-    for (auto& g : gItems) {
-        g.coverChecked = false;
-        if (!gIsQlaunch && g.kind < K_FOLDER) loadIcon(g);
-    }
-    if (gAllowHomeArtwork && current()) {
-        gWalls.request(current()->id, false);
-        gLogos.request(current()->id);
-    }
-    if (app.albumPos >= 0 && app.albumPos < (int)app.album.size()) {
-        showAlbum(app.albumPos);
-    }
-    if (app.picker && app.art.empty() && !app.artEmpty && !(app.artOnline && app.artGameId.empty() && !app.artGames.empty())) {
-        app.picker = false;
-        app.artSel = 0;
-    }
-    if (app.menu.open && app.menu.page == SET_DISPLAY)
-        openDisplaySettings(app.menu.sel);
-    if (gOutW != oldW || gOutH != oldH)
-        app.showToast(format("Resolução ativa: %dx%d", gOutW, gOutH));
-    return true;
+    return false;
 }
 
 // ============================================================================
@@ -6393,13 +6389,10 @@ int main(int argc, char** argv) {
     if (ok) {
         SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "1");
         readTvSettings();
-        desiredOutputSize(gOutW, gOutH);
-        if (gOutW >= 1920 && gIsQlaunch && heapAvailable() < 48u * 1024 * 1024) {
-            gOutW = 1280;
-            gOutH = 720;
-        }
-        SDL_AtomicSet(&gTargetWallW, gOutW);
-        SDL_AtomicSet(&gTargetWallH, gOutH);
+        gOutW = SCREEN_W;
+        gOutH = SCREEN_H;
+        SDL_AtomicSet(&gTargetWallW, SCREEN_W);
+        SDL_AtomicSet(&gTargetWallH, SCREEN_H);
         bootLog("SDL window");
         gWindow = SDL_CreateWindow("PS5Launcher", 0, 0, gOutW, gOutH, SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN);
         bootLog("SDL renderer");
@@ -6551,15 +6544,18 @@ int main(int argc, char** argv) {
 
             gInput.update(dt);
             handleInput(gInput.down);
-            // Teclado e applets bloqueiam aqui; isso nao e repouso.
-            if (gInput.down) {
+            // Teclado e applets bloqueiam aqui; so reseta o relogio quando houve pausa longa.
+            if (gInput.down && elapsedSec > 0.2) {
                 timeGetCurrentTime(TimeType_Default, &rtcLast);
                 last = SDL_GetPerformanceCounter();
             }
             if (!app.running) break;
             const bool menu = gIsQlaunch && !app.locked && app.screen == SCR_HOME;
+            const bool scrollingNow = (std::fabs(app.gameAnim - (float)app.game) > 0.025f) ||
+                                      (app.grid && (std::fabs(app.hx - (float)(app.game % 18 % 6)) > 0.04f ||
+                                                    std::fabs(app.hy - (float)(app.game % 18 / 6)) > 0.04f));
             if (menu && !menuFrames) heapAvailable("Before menu");
-            if (menu && menuFrames && wallsStarted && gAllowHomeArtwork) {
+            if (menu && menuFrames && wallsStarted && gAllowHomeArtwork && !scrollingNow) {
                 covers::update(gItems, gView, app.game, app.grid, app.bgCur, app.bgPrev,
                     gFrame, true, dropIcon, [](Item& item) { loadIcon(item); });
             }
@@ -6597,7 +6593,7 @@ int main(int argc, char** argv) {
                 if (menuFrames == 30) heapAvailable("Covers window");
                 if (menuFrames == 120) heapAvailable("Menu frame 120");
             }
-            if (gIsQlaunch && gAllowHomeArtwork && (firstFrame || (gFrame % 15 == 0)) &&
+            if (gIsQlaunch && gAllowHomeArtwork && !scrollingNow && (firstFrame || (gFrame % 60 == 0)) &&
                 heapAvailable() < 32u * 1024 * 1024) {
                 heapAvailable("Low memory, pausing artwork");
                 gAllowHomeArtwork = false;
