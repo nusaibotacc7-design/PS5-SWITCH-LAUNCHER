@@ -14,6 +14,7 @@
 #include <curl/curl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
 #include <cstdarg>
@@ -85,6 +86,7 @@ static bool              gBootWinOk = false;
 static bool              gBootSmOk = false;
 static bool              gIsQlaunch = false;
 static bool gAllowHomeArtwork = true;
+static bool gLowMemoryMode = false;
 static bool              gQlaunchNeedForeground = false;
 static bool              gGameInFront = false;
 static AppletApplication gRunningApp = {};
@@ -1218,53 +1220,243 @@ static void readTitle(NacpStruct& nacp, std::string& name, std::string& author) 
 }
 
 static SDL_Texture* makeBlur(SDL_Surface* src) {
-    SDL_Surface* conv = SDL_ConvertSurfaceFormat(src, SDL_PIXELFORMAT_RGBA32, 0);
+    if (!src || src->w < 1 || src->h < 1) return nullptr;
+    SDL_Surface* conv = (src->format->format == SDL_PIXELFORMAT_RGBA32)
+        ? src
+        : SDL_ConvertSurfaceFormat(src, SDL_PIXELFORMAT_RGBA32, 0);
     if (!conv) return nullptr;
     SDL_Surface* small = SDL_CreateRGBSurfaceWithFormat(0, 16, 9, 32, SDL_PIXELFORMAT_RGBA32);
     SDL_Texture* t = nullptr;
     if (small) {
         SDL_SetSurfaceBlendMode(conv, SDL_BLENDMODE_NONE);
-        SDL_Rect crop = {0, conv->h * 7 / 32, conv->w, conv->h * 9 / 16};
-        SDL_SoftStretchLinear(conv, &crop, small, nullptr);
-        t = textureFromSurface(small);
+        SDL_SetSurfaceBlendMode(small, SDL_BLENDMODE_NONE);
+        int cropY = std::max(0, std::min(conv->h - 1, conv->h * 7 / 32));
+        int cropH = std::max(1, std::min(conv->h - cropY, conv->h * 9 / 16));
+        SDL_Rect crop = {0, cropY, conv->w, cropH};
+        int rc = SDL_SoftStretchLinear(conv, &crop, small, nullptr);
+        if (rc != 0) rc = SDL_BlitScaled(conv, &crop, small, nullptr);
+        if (rc == 0) {
+            for (int y = 0; y < small->h; y++) {
+                Uint8* row = (Uint8*)small->pixels + y * small->pitch;
+                for (int x = 0; x < small->w; x++) row[x * 4 + 3] = 255;
+            }
+            t = textureFromSurface(small);
+        }
         SDL_FreeSurface(small);
     }
-    SDL_FreeSurface(conv);
+    if (conv != src) SDL_FreeSurface(conv);
     return t;
 }
 
-// reduz a imagem para no maximo maxSide pixels (economia de memoria)
+// Escala bilinear direta de RGB24/RGBA32/ARGB32/BGRA32 para RGBA32 sem alocar copia intermediaria.
+static bool scaleDirectBilinear(SDL_Surface* src, const SDL_Rect& crop, SDL_Surface* dst, bool forceOpaque) {
+    if (!src || !dst || !src->format || !dst->format) return false;
+    const int bpp = src->format->BytesPerPixel;
+    if (bpp != 3 && bpp != 4) return false;
+    if (src->format->BitsPerPixel < 24 || src->format->Rmask == 0 || src->format->Gmask == 0 || src->format->Bmask == 0)
+        return false;
+    if (dst->format->format != SDL_PIXELFORMAT_RGBA32) return false;
+    if (SDL_MUSTLOCK(src) && SDL_LockSurface(src) != 0) return false;
+    if (SDL_MUSTLOCK(dst) && SDL_LockSurface(dst) != 0) {
+        if (SDL_MUSTLOCK(src)) SDL_UnlockSurface(src);
+        return false;
+    }
+    const Uint32 rm = src->format->Rmask, gm = src->format->Gmask, bm = src->format->Bmask, am = src->format->Amask;
+    const Uint8 rs = src->format->Rshift, gs = src->format->Gshift, bs = src->format->Bshift, as = src->format->Ashift;
+    const bool hasAlpha = (!forceOpaque && am != 0);
+    const int srcW = crop.w, srcH = crop.h, dstW = dst->w, dstH = dst->h;
+    const int maxX = src->w - 1, maxY = src->h - 1;
+    const Uint8* sp = (const Uint8*)src->pixels;
+    Uint8* dp = (Uint8*)dst->pixels;
+    const float xScale = dstW > 1 ? (float)(srcW - 1) / (float)(dstW - 1) : 0.0f;
+    const float yScale = dstH > 1 ? (float)(srcH - 1) / (float)(dstH - 1) : 0.0f;
+
+    auto readPx = [&](int x, int y, Uint32& r, Uint32& g, Uint32& b, Uint32& a) {
+        const Uint8* p = sp + y * src->pitch + x * bpp;
+        Uint32 v = (bpp == 4)
+            ? *(const Uint32*)p
+            : ((SDL_BYTEORDER == SDL_BIG_ENDIAN)
+                ? (((Uint32)p[0] << 16) | ((Uint32)p[1] << 8) | (Uint32)p[2])
+                : ((Uint32)p[0] | ((Uint32)p[1] << 8) | ((Uint32)p[2] << 16)));
+        r = (v & rm) >> rs;
+        g = (v & gm) >> gs;
+        b = (v & bm) >> bs;
+        a = hasAlpha ? ((v & am) >> as) : 255u;
+    };
+
+    for (int y = 0; y < dstH; y++) {
+        float fy = (float)crop.y + y * yScale;
+        int y0 = std::max(0, std::min(maxY, (int)fy));
+        int y1 = std::min(maxY, y0 + 1);
+        Uint32 wy = (Uint32)((fy - (float)y0) * 256.0f + 0.5f);
+        Uint32 iwy = 256u - wy;
+        Uint8* outRow = dp + y * dst->pitch;
+        for (int x = 0; x < dstW; x++) {
+            float fx = (float)crop.x + x * xScale;
+            int x0 = std::max(0, std::min(maxX, (int)fx));
+            int x1 = std::min(maxX, x0 + 1);
+            Uint32 wx = (Uint32)((fx - (float)x0) * 256.0f + 0.5f);
+            Uint32 iwx = 256u - wx;
+            Uint32 r00, g00, b00, a00, r10, g10, b10, a10, r01, g01, b01, a01, r11, g11, b11, a11;
+            readPx(x0, y0, r00, g00, b00, a00);
+            readPx(x1, y0, r10, g10, b10, a10);
+            readPx(x0, y1, r01, g01, b01, a01);
+            readPx(x1, y1, r11, g11, b11, a11);
+            if (!hasAlpha) {
+                Uint32 r0 = (r00 * iwx + r10 * wx) >> 8;
+                Uint32 g0 = (g00 * iwx + g10 * wx) >> 8;
+                Uint32 b0 = (b00 * iwx + b10 * wx) >> 8;
+                Uint32 r1 = (r01 * iwx + r11 * wx) >> 8;
+                Uint32 g1 = (g01 * iwx + g11 * wx) >> 8;
+                Uint32 b1 = (b01 * iwx + b11 * wx) >> 8;
+                outRow[x * 4 + 0] = (Uint8)((r0 * iwy + r1 * wy) >> 8);
+                outRow[x * 4 + 1] = (Uint8)((g0 * iwy + g1 * wy) >> 8);
+                outRow[x * 4 + 2] = (Uint8)((b0 * iwy + b1 * wy) >> 8);
+                outRow[x * 4 + 3] = 255;
+            } else {
+                // Interpola com alfa premultiplicado para evitar halos escuros em logos PNG.
+                Uint32 w00 = iwx * iwy * a00, w10 = wx * iwy * a10, w01 = iwx * wy * a01, w11 = wx * wy * a11;
+                Uint32 wSum = w00 + w10 + w01 + w11;
+                Uint32 a0 = (a00 * iwx + a10 * wx) >> 8;
+                Uint32 a1 = (a01 * iwx + a11 * wx) >> 8;
+                Uint32 aOut = (a0 * iwy + a1 * wy) >> 8;
+                if (wSum > 0) {
+                    outRow[x * 4 + 0] = (Uint8)((r00 * w00 + r10 * w10 + r01 * w01 + r11 * w11) / wSum);
+                    outRow[x * 4 + 1] = (Uint8)((g00 * w00 + g10 * w10 + g01 * w01 + g11 * w11) / wSum);
+                    outRow[x * 4 + 2] = (Uint8)((b00 * w00 + b10 * w10 + b01 * w01 + b11 * w11) / wSum);
+                    outRow[x * 4 + 3] = (Uint8)aOut;
+                } else {
+                    outRow[x * 4 + 0] = outRow[x * 4 + 1] = outRow[x * 4 + 2] = outRow[x * 4 + 3] = 0;
+                }
+            }
+        }
+    }
+    if (SDL_MUSTLOCK(dst)) SDL_UnlockSurface(dst);
+    if (SDL_MUSTLOCK(src)) SDL_UnlockSurface(src);
+    return true;
+}
+
+// reduz a imagem para no maximo maxSide pixels (economia de memoria, sem duplicar superficie cheia)
 static SDL_Surface* shrink(SDL_Surface* s, int maxSide) {
     if (!s) return nullptr;
-    if (s->w < 1 || s->h < 1 || s->w > 4096 || s->h > 4096) {
+    if (s->w < 1 || s->h < 1 || s->w > 8192 || s->h > 8192) {
         SDL_FreeSurface(s);
         return nullptr;
     }
-    SDL_Surface* conv = s;
-    if (s->format->format != SDL_PIXELFORMAT_RGBA32) {
-        conv = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_RGBA32, 0);
-        SDL_FreeSurface(s);
+    if (s->w <= maxSide && s->h <= maxSide) {
+        if (s->format->format == SDL_PIXELFORMAT_RGBA32) return s;
+        SDL_Surface* conv = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_RGBA32, 0);
+        if (conv) { SDL_FreeSurface(s); return conv; }
+        return s;
     }
-    if (!conv || (conv->w <= maxSide && conv->h <= maxSide)) return conv;
-    float k = (float)maxSide / std::max(conv->w, conv->h);
-    int outW = std::max(1, (int)(conv->w * k));
-    int outH = std::max(1, (int)(conv->h * k));
+    float k = (float)maxSide / std::max(s->w, s->h);
+    int outW = std::max(1, (int)(s->w * k));
+    int outH = std::max(1, (int)(s->h * k));
     SDL_Surface* out = SDL_CreateRGBSurfaceWithFormat(0, outW, outH, 32, SDL_PIXELFORMAT_RGBA32);
     if (!out) {
-        if (!gIsQlaunch) return conv;
-        SDL_FreeSurface(conv);
+        if (!gIsQlaunch && s->w <= 1280 && s->h <= 1280) return s;
+        SDL_FreeSurface(s);
         return nullptr;
     }
-    SDL_SetSurfaceBlendMode(conv, SDL_BLENDMODE_NONE);
+    SDL_SetSurfaceBlendMode(s, SDL_BLENDMODE_NONE);
     SDL_SetSurfaceBlendMode(out, SDL_BLENDMODE_NONE);
-    int rc = SDL_SoftStretchLinear(conv, nullptr, out, nullptr);
-    if (rc != 0) rc = SDL_BlitScaled(conv, nullptr, out, nullptr);
-    SDL_FreeSurface(conv);
-    if (rc != 0) {
+    SDL_Rect full = {0, 0, s->w, s->h};
+    bool ok = false;
+    if (s->format->format == SDL_PIXELFORMAT_RGBA32) {
+        ok = (SDL_SoftStretchLinear(s, nullptr, out, nullptr) == 0) ||
+             (SDL_BlitScaled(s, nullptr, out, nullptr) == 0);
+    } else {
+        ok = scaleDirectBilinear(s, full, out, false);
+        if (!ok) ok = (SDL_BlitScaled(s, nullptr, out, nullptr) == 0);
+    }
+    SDL_FreeSurface(s);
+    if (!ok) {
         SDL_FreeSurface(out);
         return nullptr;
     }
     return out;
+}
+
+// Le dimensoes reais de PNG/JPEG/WebP diretamente do cabecalho (0 bytes de decode em RAM).
+static bool readImageDims(const std::string& path, int& outW, int& outH) {
+    outW = outH = 0;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    unsigned char h[32] = {0};
+    size_t got = fread(h, 1, sizeof(h), f);
+    if (got >= 24 && h[0] == 0x89 && h[1] == 'P' && h[2] == 'N' && h[3] == 'G' &&
+        h[4] == 0x0D && h[5] == 0x0A && h[6] == 0x1A && h[7] == 0x0A &&
+        std::memcmp(h + 12, "IHDR", 4) == 0) {
+        outW = ((int)h[16] << 24) | ((int)h[17] << 16) | ((int)h[18] << 8) | (int)h[19];
+        outH = ((int)h[20] << 24) | ((int)h[21] << 16) | ((int)h[22] << 8) | (int)h[23];
+        fclose(f);
+        return outW > 0 && outH > 0;
+    }
+    if (got >= 30 && std::memcmp(h, "RIFF", 4) == 0 && std::memcmp(h + 8, "WEBP", 4) == 0) {
+        if (std::memcmp(h + 12, "VP8X", 4) == 0) {
+            outW = 1 + ((int)h[24] | ((int)h[25] << 8) | ((int)h[26] << 16));
+            outH = 1 + ((int)h[27] | ((int)h[28] << 8) | ((int)h[29] << 16));
+        } else if (std::memcmp(h + 12, "VP8L", 4) == 0 && h[20] == 0x2F) {
+            unsigned int bits = (unsigned int)h[21] | ((unsigned int)h[22] << 8) |
+                                ((unsigned int)h[23] << 16) | ((unsigned int)h[24] << 24);
+            outW = 1 + (int)(bits & 0x3FFFU);
+            outH = 1 + (int)((bits >> 14) & 0x3FFFU);
+        } else if (std::memcmp(h + 12, "VP8 ", 4) == 0 && h[23] == 0x9D && h[24] == 0x01 && h[25] == 0x2A) {
+            outW = ((int)h[26] | ((int)h[27] << 8)) & 0x3FFF;
+            outH = ((int)h[28] | ((int)h[29] << 8)) & 0x3FFF;
+        }
+        fclose(f);
+        return outW > 0 && outH > 0;
+    }
+    if (got >= 4 && h[0] == 0xFF && h[1] == 0xD8) {
+        if (fseek(f, 2, SEEK_SET) == 0) {
+            for (int iter = 0; iter < 512; iter++) {
+                int c = fgetc(f);
+                if (c == EOF) break;
+                if (c != 0xFF) continue;
+                int m = fgetc(f);
+                while (m == 0xFF) m = fgetc(f);
+                if (m == EOF || m == 0xD9 || m == 0xDA) break;
+                if (m == 0x00 || m == 0x01 || (m >= 0xD0 && m <= 0xD8)) continue;
+                unsigned char lenBuf[2];
+                if (fread(lenBuf, 1, 2, f) != 2) break;
+                int segLen = ((int)lenBuf[0] << 8) | (int)lenBuf[1];
+                if (segLen < 2) break;
+                bool isSof = (m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC);
+                if (isSof && segLen >= 7) {
+                    unsigned char sof[5];
+                    if (fread(sof, 1, 5, f) == 5) {
+                        outH = ((int)sof[1] << 8) | (int)sof[2];
+                        outW = ((int)sof[3] << 8) | (int)sof[4];
+                    }
+                    break;
+                }
+                if (fseek(f, segLen - 2, SEEK_CUR) != 0) break;
+            }
+        }
+        fclose(f);
+        return outW > 0 && outH > 0;
+    }
+    fclose(f);
+    return false;
+}
+
+static bool copyFileStream(const std::string& src, const std::string& dst) {
+    FILE* in = fopen(src.c_str(), "rb");
+    if (!in) return false;
+    FILE* out = fopen(dst.c_str(), "wb");
+    if (!out) { fclose(in); return false; }
+    char buf[16384];
+    size_t n;
+    bool ok = true;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) { ok = false; break; }
+    }
+    if (ferror(in)) ok = false;
+    fclose(in);
+    if (fclose(out) != 0) ok = false;
+    if (!ok) remove(dst.c_str());
+    return ok;
 }
 
 // Le icone e dados de um .nro
@@ -1554,20 +1746,23 @@ struct Wallpapers {
     SDL_cond* cond = nullptr;
     SDL_atomic_t quit;
     bool netReady = false;
+    std::atomic<u64> activeId{0};
+    std::atomic<u64> cancelTarget{0};
+    std::atomic<bool> lowMem{false};
 
     // protegidos por mtx
     u64 wanted = 0;
     bool wantedForce = false;
     u32 globalGen = 0;
     std::map<u64, u32> itemGen;
-    struct DoneEntry { u64 id; u32 gen; u32 gGen; SDL_Surface* surf; };
+    struct DoneEntry { u64 id; u32 gen; u32 gGen; SDL_Surface* surf; bool retryFast; };
     std::vector<DoneEntry> done;
 
     // somente thread principal
     std::map<u64, SDL_Texture*> textures;
     std::map<SDL_Texture*, std::pair<int, int>> dims;
     std::vector<u64> order;
-    std::map<u64, u32> failedAt;
+    std::map<u64, u32> failedUntil;
     u64 pending = 0;
     u32 pendingGen = 0;
     u32 pendingGlobal = 0;
@@ -1578,18 +1773,27 @@ struct Wallpapers {
     }
 
     bool isFailed(u64 id) {
-        auto it = failedAt.find(id);
-        if (it == failedAt.end()) return false;
-        if (SDL_GetTicks() - it->second >= 8000) {
-            failedAt.erase(it);
+        auto it = failedUntil.find(id);
+        if (it == failedUntil.end()) return false;
+        if ((s32)(SDL_GetTicks() - it->second) >= 0) {
+            failedUntil.erase(it);
             return false;
         }
         return true;
     }
 
+    bool isPending(u64 id) const {
+        return id != 0 && pending == id;
+    }
+
     static size_t writeCb(void* ptr, size_t s, size_t n, void* f) { return fwrite(ptr, s, n, (FILE*)f); }
     static int progressCb(void* self, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
-        return SDL_AtomicGet(&((Wallpapers*)self)->quit);
+        Wallpapers* w = (Wallpapers*)self;
+        if (SDL_AtomicGet(&w->quit)) return 1;
+        const u64 active = w->activeId.load(std::memory_order_relaxed);
+        const u64 target = w->cancelTarget.load(std::memory_order_relaxed);
+        if (target != 0 && active != 0 && target != active) return 1;
+        return 0;
     }
 
     bool downloadUrl(const std::string& url, const std::string& dest) {
@@ -1607,8 +1811,8 @@ struct Wallpapers {
         curl_easy_setopt(c, CURLOPT_WRITEDATA, f);
         curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
         curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
-        curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 4L);
-        curl_easy_setopt(c, CURLOPT_TIMEOUT, 12L);
+        curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 3L);
+        curl_easy_setopt(c, CURLOPT_TIMEOUT, 8L);
         curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
         curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(c, CURLOPT_USERAGENT, "PS5Launcher/1.0");
@@ -1639,70 +1843,99 @@ struct Wallpapers {
     }
 
     bool download(u64 id, const std::string& dest) {
-        if (!netReady || (id >> 56) == 0xFF) return false;  // homebrew nao tem arte online automatica
+        if (!netReady || lowMem.load(std::memory_order_relaxed) || (id >> 56) == 0xFF) return false;
         return downloadUrl("https://tinfoil.media/ti/" + titleHex(id) + "/1280/720/", dest);
     }
 
-    static SDL_Surface* loadScaled(const std::string& path) {
+    static SDL_Surface* loadScaled(const std::string& path, bool compact, bool& outOom) {
+        outOom = false;
+        struct stat st{};
+        const size_t maxBytes = gIsQlaunch ? (16u * 1024 * 1024) : (32u * 1024 * 1024);
+        if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || (size_t)st.st_size > maxBytes)
+            return nullptr;
+        int hdrW = 0, hdrH = 0;
+        if (readImageDims(path, hdrW, hdrH) && (hdrW < 1 || hdrH < 1 || hdrW > 8192 || hdrH > 8192))
+            return nullptr;
         SDL_Surface* s = IMG_Load(path.c_str());
         if (!s) return nullptr;
-        SDL_Surface* conv = s;
-        if (s->format->format != SDL_PIXELFORMAT_RGBA32) {
-            conv = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_RGBA32, 0);
+        if (s->w < 1 || s->h < 1 || s->w > 8192 || s->h > 8192) {
             SDL_FreeSurface(s);
-        }
-        if (!conv) return nullptr;
-        // Recorta o centro em 16:9 e limita a resolucao ativa (1920x1080 na dock ou 1280x720).
-        SDL_Rect crop = {0, 0, conv->w, conv->h};
-        if ((long long)conv->w * 9 > (long long)conv->h * 16) {
-            crop.w = std::max(1, (int)((long long)conv->h * 16 / 9));
-            crop.x = std::max(0, (conv->w - crop.w) / 2);
-        } else {
-            crop.h = std::max(1, (int)((long long)conv->w * 9 / 16));
-            crop.y = std::max(0, (conv->h - crop.h) / 2);
-        }
-        if (crop.x + crop.w > conv->w) crop.w = conv->w - crop.x;
-        if (crop.y + crop.h > conv->h) crop.h = conv->h - crop.y;
-        const int outW = std::max(1, std::min(crop.w, SCREEN_W));
-        const int outH = std::max(1, std::min(crop.h, SCREEN_H));
-        if (crop.x == 0 && crop.y == 0 && outW == conv->w && outH == conv->h) return conv;
-        SDL_Surface* out = SDL_CreateRGBSurfaceWithFormat(0, outW, outH, 32, SDL_PIXELFORMAT_RGBA32);
-        if (!out) {
-            // Se nao houver memoria para o crop, aproveita a superficie ja carregada (evita fundo preto/borrado).
-            if (!gIsQlaunch || (conv->w <= 1920 && conv->h <= 1080)) return conv;
-            SDL_FreeSurface(conv);
             return nullptr;
         }
-        SDL_SetSurfaceBlendMode(conv, SDL_BLENDMODE_NONE);
+
+        // Recorta o centro em 16:9 diretamente na imagem original (sem duplicar em RGBA32).
+        SDL_Rect crop = {0, 0, s->w, s->h};
+        if ((long long)s->w * 9 > (long long)s->h * 16) {
+            crop.w = std::max(1, (int)((long long)s->h * 16 / 9));
+            crop.x = std::max(0, (s->w - crop.w) / 2);
+        } else {
+            crop.h = std::max(1, (int)((long long)s->w * 9 / 16));
+            crop.y = std::max(0, (s->h - crop.h) / 2);
+        }
+        if (crop.x + crop.w > s->w) crop.w = s->w - crop.x;
+        if (crop.y + crop.h > s->h) crop.h = s->h - crop.y;
+
+        if (!compact && s->format->format == SDL_PIXELFORMAT_RGBA32 &&
+            crop.x == 0 && crop.y == 0 && s->w <= SCREEN_W && s->h <= SCREEN_H) {
+            SDL_SetSurfaceBlendMode(s, SDL_BLENDMODE_NONE);
+            return s;
+        }
+
+        const int tryW[3] = {compact ? 960 : SCREEN_W, 960, 640};
+        const int tryH[3] = {compact ? 540 : SCREEN_H, 540, 360};
+        SDL_Surface* out = nullptr;
+        for (int i = 0; i < 3; i++) {
+            int outW = std::max(1, std::min(crop.w, tryW[i]));
+            int outH = std::max(1, std::min(crop.h, tryH[i]));
+            out = SDL_CreateRGBSurfaceWithFormat(0, outW, outH, 32, SDL_PIXELFORMAT_RGBA32);
+            if (out) break;
+        }
+        if (!out) {
+            outOom = true;
+            if (!gIsQlaunch || (s->w <= 1280 && s->h <= 720)) return s;
+            SDL_FreeSurface(s);
+            return nullptr;
+        }
+
+        SDL_SetSurfaceBlendMode(s, SDL_BLENDMODE_NONE);
         SDL_SetSurfaceBlendMode(out, SDL_BLENDMODE_NONE);
-        int rc = SDL_SoftStretchLinear(conv, &crop, out, nullptr);
-        if (rc != 0) rc = SDL_BlitScaled(conv, &crop, out, nullptr);
-        SDL_FreeSurface(conv);
-        if (rc != 0) {
+        bool ok = false;
+        if (s->format->format == SDL_PIXELFORMAT_RGBA32) {
+            ok = (SDL_SoftStretchLinear(s, &crop, out, nullptr) == 0) ||
+                 (SDL_BlitScaled(s, &crop, out, nullptr) == 0);
+        } else {
+            ok = scaleDirectBilinear(s, crop, out, true);
+            if (!ok) ok = (SDL_BlitScaled(s, &crop, out, nullptr) == 0);
+        }
+        SDL_FreeSurface(s);
+        if (!ok) {
+            outOom = true;
             SDL_FreeSurface(out);
             return nullptr;
         }
         return out;
     }
 
-    SDL_Surface* resolve(u64 id, bool force) {
+    SDL_Surface* resolve(u64 id, bool force, bool compact, bool& outOom) {
+        outOom = false;
         std::string hex = titleHex(id);
         std::string local = findMediaFile(std::string(MEDIA_DIR "/") + hex, "bg");
         if (!local.empty()) {
-            SDL_Surface* s = loadScaled(local);
+            SDL_Surface* s = loadScaled(local, compact, outOom);
             if (s) return s;
             return nullptr;  // nao troca imagem escolhida pelo usuario por cache antigo
         }
         std::string cache = std::string(CACHE_DIR "/") + hex + "_bg.jpg";
         if (!force && fileExists(cache)) {
-            SDL_Surface* s = loadScaled(cache);
+            SDL_Surface* s = loadScaled(cache, compact, outOom);
             if (s) return s;
-            remove(cache.c_str());  // cache corrompido
+            if (!outOom) remove(cache.c_str());  // so apaga cache realmente corrompido
+            else return nullptr;
         }
         if (download(id, cache)) {
-            SDL_Surface* s = loadScaled(cache);
+            SDL_Surface* s = loadScaled(cache, compact, outOom);
             if (s) return s;
-            remove(cache.c_str());
+            if (!outOom) remove(cache.c_str());
         }
         return nullptr;
     }
@@ -1718,12 +1951,16 @@ struct Wallpapers {
             u32 gen = w->genOf(id);
             u32 gGen = w->globalGen;
             w->wanted = 0;
+            w->activeId.store(id, std::memory_order_relaxed);
             SDL_UnlockMutex(w->mtx);
             if (SDL_AtomicGet(&w->quit)) break;
-            SDL_Surface* s = w->resolve(id, force);
+            bool outOom = false;
+            bool compact = w->lowMem.load(std::memory_order_relaxed);
+            SDL_Surface* s = w->resolve(id, force, compact, outOom);
             SDL_LockMutex(w->mtx);
+            w->activeId.store(0, std::memory_order_relaxed);
             if (gen == w->genOf(id) && gGen == w->globalGen && !SDL_AtomicGet(&w->quit)) {
-                w->done.push_back({id, gen, gGen, s});
+                w->done.push_back({id, gen, gGen, s, outOom});
             } else if (s) {
                 SDL_FreeSurface(s);
             }
@@ -1735,6 +1972,9 @@ struct Wallpapers {
     void init(bool net) {
         netReady = net;
         SDL_AtomicSet(&quit, 0);
+        activeId.store(0, std::memory_order_relaxed);
+        cancelTarget.store(0, std::memory_order_relaxed);
+        lowMem.store(false, std::memory_order_relaxed);
         mtx = SDL_CreateMutex();
         cond = SDL_CreateCond();
         if (!mtx || !cond) return;
@@ -1742,15 +1982,29 @@ struct Wallpapers {
     }
 
     void request(u64 id, bool force = false) {
-        if (!gAllowHomeArtwork || !thread || !mtx) return;
-        if (force) failedAt.erase(id);
+        if (!gAllowHomeArtwork || !thread || !mtx || id == 0) return;
+        if (force) failedUntil.erase(id);
         if (!force) {
-            if (textures.count(id) || pending == id) return;
+            if (textures.count(id)) return;
             if (isFailed(id)) return;
         }
         SDL_LockMutex(mtx);
+        cancelTarget.store(id, std::memory_order_relaxed);
+        const u32 g = genOf(id);
+        if (!force && pending == id && pendingGen == g && pendingGlobal == globalGen) {
+            if (wanted == id || activeId.load(std::memory_order_relaxed) == id) {
+                SDL_UnlockMutex(mtx);
+                return;
+            }
+            for (const auto& d : done) {
+                if (d.id == id && d.gen == g && d.gGen == globalGen) {
+                    SDL_UnlockMutex(mtx);
+                    return;
+                }
+            }
+        }
         pending = id;
-        pendingGen = genOf(id);
+        pendingGen = g;
         pendingGlobal = globalGen;
         wanted = id;
         wantedForce = force;
@@ -1758,10 +2012,24 @@ struct Wallpapers {
         SDL_UnlockMutex(mtx);
     }
 
+    void trim(SDL_Texture* cur, SDL_Texture* prev, u64 curId, size_t maxKeep) {
+        for (size_t i = 0; order.size() > maxKeep && i < order.size();) {
+            SDL_Texture* v = textures[order[i]];
+            if (v == cur || v == prev || (curId && order[i] == curId)) {
+                i++;
+                continue;
+            }
+            dims.erase(v);
+            SDL_DestroyTexture(v);
+            textures.erase(order[i]);
+            order.erase(order.begin() + i);
+        }
+    }
+
     // Converte no maximo 1 wallpaper por frame (evita engasgos ao passar jogos rapido)
     void poll(SDL_Texture*& cur, SDL_Texture*& prev, u64 curId = 0) {
         if (!mtx) return;
-        DoneEntry r = {0, 0, 0, nullptr};
+        DoneEntry r = {0, 0, 0, nullptr, false};
         bool has = false;
         SDL_LockMutex(mtx);
         if (!done.empty()) {
@@ -1791,17 +2059,21 @@ struct Wallpapers {
         if (!has) return;
         if (pending == r.id && pendingGen == r.gen && pendingGlobal == r.gGen) pending = 0;
         if (!r.surf) {
-            failedAt[r.id] = SDL_GetTicks();
+            failedUntil[r.id] = SDL_GetTicks() + (r.retryFast ? 2000u : 8000u);
             return;
         }
         int sw = r.surf->w, sh = r.surf->h;
         SDL_Texture* t = textureFromSurface(r.surf);
+        if (!t) {
+            trim(cur, prev, curId, 1u);
+            t = textureFromSurface(r.surf);
+        }
         SDL_FreeSurface(r.surf);
         if (!t) {
-            failedAt[r.id] = SDL_GetTicks();
+            failedUntil[r.id] = SDL_GetTicks() + 2000u;
             return;
         }
-        failedAt.erase(r.id);
+        failedUntil.erase(r.id);
         auto old = textures.find(r.id);
         if (old != textures.end()) {
             if (cur == old->second) cur = t;
@@ -1813,17 +2085,8 @@ struct Wallpapers {
         textures[r.id] = t;
         dims[t] = {sw, sh};
         order.push_back(r.id);
-        for (size_t i = 0; order.size() > (gIsQlaunch ? 3u : 6u) && i < order.size();) {
-            SDL_Texture* v = textures[order[i]];
-            if (v == cur || v == prev || (curId && order[i] == curId)) {
-                i++;
-                continue;
-            }
-            dims.erase(v);
-            SDL_DestroyTexture(v);
-            textures.erase(order[i]);
-            order.erase(order.begin() + i);
-        }
+        const size_t maxKeep = lowMem.load(std::memory_order_relaxed) ? 2u : (gIsQlaunch ? 5u : 8u);
+        trim(cur, prev, curId, maxKeep);
     }
 
     void invalidate(u64 id, SDL_Texture*& cur, SDL_Texture*& prev) {
@@ -1831,6 +2094,8 @@ struct Wallpapers {
             SDL_LockMutex(mtx);
             itemGen[id]++;
             if (wanted == id) wanted = 0;
+            if (cancelTarget.load(std::memory_order_relaxed) == id)
+                cancelTarget.store(0, std::memory_order_relaxed);
             for (auto it = done.begin(); it != done.end();) {
                 if (it->id == id) {
                     if (it->surf) SDL_FreeSurface(it->surf);
@@ -1839,10 +2104,10 @@ struct Wallpapers {
                     ++it;
                 }
             }
+            if (pending == id) pending = 0;
             SDL_UnlockMutex(mtx);
         }
-        failedAt.erase(id);
-        if (pending == id) pending = 0;
+        failedUntil.erase(id);
         auto it = textures.find(id);
         if (it == textures.end()) return;
         if (cur == it->second) cur = nullptr;
@@ -1858,9 +2123,11 @@ struct Wallpapers {
             SDL_LockMutex(mtx);
             globalGen++;
             wanted = 0;
+            cancelTarget.store(0, std::memory_order_relaxed);
             for (auto& d : done)
                 if (d.surf) SDL_FreeSurface(d.surf);
             done.clear();
+            pending = 0;
             SDL_UnlockMutex(mtx);
         }
         for (auto& t : textures) {
@@ -1871,8 +2138,7 @@ struct Wallpapers {
         textures.clear();
         dims.clear();
         order.clear();
-        failedAt.clear();
-        pending = 0;
+        failedUntil.clear();
     }
 
     bool getDims(SDL_Texture* t, int& w, int& h) const {
@@ -1892,13 +2158,19 @@ struct Wallpapers {
         if (thread) {
             SDL_LockMutex(mtx);
             SDL_AtomicSet(&quit, 1);
+            cancelTarget.store(0, std::memory_order_relaxed);
             SDL_CondSignal(cond);
             SDL_UnlockMutex(mtx);
             thread.join();
         }
         for (auto& r : done)
             if (r.surf) SDL_FreeSurface(r.surf);
+        done.clear();
         for (auto& t : textures) SDL_DestroyTexture(t.second);
+        textures.clear();
+        dims.clear();
+        order.clear();
+        failedUntil.clear();
         if (cond) SDL_DestroyCond(cond);
         if (mtx) SDL_DestroyMutex(mtx);
     }
@@ -2408,9 +2680,9 @@ struct Job {
             gameId = games[0].first;
         }
         const int maxItems = gIsQlaunch ? 10 : 15;
-        std::string url = api + (logo ? "/logos/game/" + gameId + "?mimes=image/png"
-                                 : hero ? "/heroes/game/" + gameId + "?dimensions=1920x620&mimes=image/png,image/jpeg"
-                                        : "/grids/game/" + gameId + "?dimensions=512x512,1024x1024&mimes=image/png,image/jpeg");
+        std::string url = api + (logo ? (gWebpOk ? "/logos/game/" + gameId + "?mimes=image/png,image/webp" : "/logos/game/" + gameId + "?mimes=image/png")
+                                 : hero ? (gWebpOk ? "/heroes/game/" + gameId + "?mimes=image/png,image/jpeg,image/webp" : "/heroes/game/" + gameId + "?mimes=image/png,image/jpeg")
+                                        : (gWebpOk ? "/grids/game/" + gameId + "?dimensions=512x512,1024x1024&mimes=image/png,image/jpeg,image/webp" : "/grids/game/" + gameId + "?dimensions=512x512,1024x1024&mimes=image/png,image/jpeg"));
         url += "&types=static&nsfw=false&humor=false&limit=" + std::to_string(maxItems) + "&page=" + std::to_string(page);
         code = httpGet(url, key, body, &cancel);
         if (code == 401) { error = "Chave do SteamGridDB inválida"; return; }
@@ -2436,13 +2708,54 @@ struct Job {
         if (results.empty()) noImage = true;
     }
 
+    struct FileSink { FILE* f = nullptr; size_t written = 0; size_t limit = 0; bool overflow = false; };
+    static size_t fileSinkWrite(void* d, size_t s, size_t n, void* out) {
+        FileSink* sink = (FileSink*)out;
+        if (!sink || !sink->f || !s) return 0;
+        if (n > (sink->limit - std::min(sink->written, sink->limit)) / s) {
+            sink->overflow = true;
+            return 0;
+        }
+        size_t w = fwrite(d, s, n, sink->f);
+        sink->written += w * s;
+        return w;
+    }
+
     void save() {
-        const size_t maxBytes = gIsQlaunch ? (8u * 1024 * 1024) : (16u * 1024 * 1024);
-        std::string img;
+        // Streaming direto para o cartao SD: evita picos de RAM ao salvar capas, logos e fundos.
+        const size_t maxBytes = gIsQlaunch ? (16u * 1024 * 1024) : (32u * 1024 * 1024);
+        remove(dest.c_str());
         if (source.compare(0, 4, "http") == 0) {
-            if (httpGet(source, "", img, &cancel) != 200) { error = "Falha no download"; return; }
-            if (img.empty()) { error = "Download vazio"; return; }
-            if (img.size() > maxBytes) { error = "Imagem grande demais"; return; }
+            FILE* f = fopen(dest.c_str(), "wb");
+            if (!f) { error = "Não foi possível salvar no cartão SD"; return; }
+            CURL* c = curl_easy_init();
+            if (!c) { fclose(f); remove(dest.c_str()); error = "Falha no download"; return; }
+            FileSink sink{f, 0, maxBytes, false};
+            curl_easy_setopt(c, CURLOPT_URL, source.c_str());
+            curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, fileSinkWrite);
+            curl_easy_setopt(c, CURLOPT_WRITEDATA, &sink);
+            curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+            curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
+            curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 5L);
+            curl_easy_setopt(c, CURLOPT_TIMEOUT, 25L);
+            curl_easy_setopt(c, CURLOPT_FAILONERROR, 1L);
+            curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+            curl_easy_setopt(c, CURLOPT_USERAGENT, "PS5Launcher/2.0");
+            curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+            curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, cancelCb);
+            curl_easy_setopt(c, CURLOPT_XFERINFODATA, &cancel);
+            CURLcode res = curl_easy_perform(c);
+            long code = 0;
+            curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+            curl_easy_cleanup(c);
+            fclose(f);
+            if (SDL_AtomicGet(&cancel)) { remove(dest.c_str()); return; }
+            if (sink.overflow) { remove(dest.c_str()); error = "Imagem grande demais"; return; }
+            if (res != CURLE_OK || code != 200 || sink.written == 0) {
+                remove(dest.c_str());
+                error = sink.written == 0 ? "Download vazio" : "Falha no download";
+                return;
+            }
         } else {
             struct stat st{};
             if (stat(source.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
@@ -2450,38 +2763,38 @@ struct Job {
                 return;
             }
             if ((size_t)st.st_size > maxBytes) { error = "Imagem grande demais"; return; }
-            FILE* f = fopen(source.c_str(), "rb");
-            if (!f) { error = "Não foi possível abrir a imagem"; return; }
+            FILE* in = fopen(source.c_str(), "rb");
+            if (!in) { error = "Não foi possível abrir a imagem"; return; }
+            FILE* out = fopen(dest.c_str(), "wb");
+            if (!out) { fclose(in); error = "Não foi possível salvar no cartão SD"; return; }
             char buf[16384];
-            size_t n;
-            while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-                if (SDL_AtomicGet(&cancel)) { fclose(f); return; }
-                if (img.size() + n > maxBytes || memWrite(buf, 1, n, &img) != n) {
-                    fclose(f);
-                    error = "Imagem grande demais";
-                    return;
-                }
+            size_t n, total = 0;
+            bool writeOk = true;
+            while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+                if (SDL_AtomicGet(&cancel)) { fclose(in); fclose(out); remove(dest.c_str()); return; }
+                total += n;
+                if (total > maxBytes || fwrite(buf, 1, n, out) != n) { writeOk = false; break; }
             }
-            bool readErr = ferror(f) != 0;
-            fclose(f);
-            if (readErr || img.empty()) { error = "Não foi possível abrir a imagem"; return; }
+            bool readErr = ferror(in) != 0;
+            fclose(in);
+            writeOk = (fclose(out) == 0) && writeOk;
+            if (readErr || total == 0) { remove(dest.c_str()); error = "Não foi possível abrir a imagem"; return; }
+            if (!writeOk) { remove(dest.c_str()); error = total > maxBytes ? "Imagem grande demais" : "Não foi possível salvar no cartão SD"; return; }
         }
-        if (SDL_AtomicGet(&cancel)) return;
-        ext = detectImageExt(img.data(), img.size());
-        if (ext.empty()) { error = "Formato de imagem não suportado"; return; }
-        SDL_Surface* test = loadSurfaceFromMem(img.data(), img.size());
-        if (!test || test->w < 16 || test->h < 16 || test->w > 4096 || test->h > 4096) {
-            if (test) SDL_FreeSurface(test);
+        if (SDL_AtomicGet(&cancel)) { remove(dest.c_str()); return; }
+        FILE* check = fopen(dest.c_str(), "rb");
+        if (!check) { remove(dest.c_str()); error = "Não foi possível salvar no cartão SD"; return; }
+        unsigned char magic[12] = {0};
+        size_t got = fread(magic, 1, sizeof(magic), check);
+        fclose(check);
+        ext = detectImageExt(magic, got);
+        if (ext.empty()) { remove(dest.c_str()); error = "Formato de imagem não suportado"; return; }
+        int imgW = 0, imgH = 0;
+        if (!readImageDims(dest, imgW, imgH) || imgW < 16 || imgH < 16 || imgW > 8192 || imgH > 8192) {
+            remove(dest.c_str());
             error = "Dimensão ou formato de imagem inválido";
             return;
         }
-        SDL_FreeSurface(test);
-        if (SDL_AtomicGet(&cancel)) return;
-        FILE* f = fopen(dest.c_str(), "wb");
-        if (!f) { error = "Não foi possível salvar no cartão SD"; return; }
-        bool ok = fwrite(img.data(), 1, img.size(), f) == img.size();
-        ok = fclose(f) == 0 && ok;
-        if (!ok) { remove(dest.c_str()); error = "Não foi possível salvar no cartão SD"; }
     }
 
     static int run(void* arg) {
@@ -3508,6 +3821,8 @@ static void searchGame() {
 }
 
 static std::string mediaDir(const Item& it) {
+    mkdir(BASE_DIR, 0777);
+    mkdir(MEDIA_DIR, 0777);
     std::string d = std::string(MEDIA_DIR "/") + titleHex(it.id);
     mkdir(d.c_str(), 0777);
     return d;
@@ -3625,16 +3940,28 @@ struct Logos {
     bool quit = false;
     u64 wanted = 0, done = 0, busy = 0;
     bool hasDone = false;
+    bool doneFailed = false;
     SDL_Surface* surf = nullptr;
     u32 doneGen = 0;
     std::map<u64, u32> itemGen;
     // somente thread principal
     std::map<u64, Entry> cache;
+    std::map<u64, u32> failedUntil;
     std::unordered_map<SDL_Texture*, std::pair<int, int>> dims;
 
     u32 genOf(u64 id) const {
         auto it = itemGen.find(id);
         return it == itemGen.end() ? 0 : it->second;
+    }
+
+    bool isFailed(u64 id) {
+        auto it = failedUntil.find(id);
+        if (it == failedUntil.end()) return false;
+        if ((s32)(SDL_GetTicks() - it->second) >= 0) {
+            failedUntil.erase(it);
+            return false;
+        }
+        return true;
     }
 
     static int run(void* arg) {
@@ -3651,11 +3978,14 @@ struct Logos {
             SDL_UnlockMutex(l->mtx);
             std::string p = findMediaFile(std::string(MEDIA_DIR "/") + titleHex(id), "logo");
             SDL_Surface* s = nullptr;
+            bool decodeFailed = false;
             if (!p.empty()) {
                 struct stat st{};
-                const size_t maxBytes = gIsQlaunch ? (8u * 1024 * 1024) : (16u * 1024 * 1024);
-                if (stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && (size_t)st.st_size <= maxBytes)
+                const size_t maxBytes = gIsQlaunch ? (16u * 1024 * 1024) : (32u * 1024 * 1024);
+                if (stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && (size_t)st.st_size <= maxBytes) {
                     s = shrink(IMG_Load(p.c_str()), 420);
+                    if (!s) decodeFailed = true;
+                }
             }
             SDL_LockMutex(l->mtx);
             l->busy = 0;
@@ -3664,6 +3994,7 @@ struct Logos {
                 l->done = id;
                 l->doneGen = g;
                 l->surf = s;
+                l->doneFailed = decodeFailed;
                 l->hasDone = true;
             } else if (s) {
                 SDL_FreeSurface(s);
@@ -3699,7 +4030,7 @@ struct Logos {
     }
 
     void request(u64 id) {
-        if (!gAllowHomeArtwork || !thread || !mtx || cache.count(id)) return;
+        if (!gAllowHomeArtwork || !thread || !mtx || cache.count(id) || isFailed(id)) return;
         SDL_LockMutex(mtx);
         if (busy != id && !(hasDone && done == id)) {
             wanted = id;
@@ -3712,15 +4043,19 @@ struct Logos {
         if (!thread || !mtx) return;
         SDL_LockMutex(mtx);
         bool got = hasDone;
+        bool failed = doneFailed;
         u64 id = done;
         SDL_Surface* s = surf;
         bool stale = got && doneGen != genOf(id);
         hasDone = false;
+        doneFailed = false;
         surf = nullptr;
         SDL_CondSignal(cond);
         SDL_UnlockMutex(mtx);
         if (!got) return;
-        if (!stale && !cache.count(id)) {
+        if (!stale && failed) {
+            failedUntil[id] = SDL_GetTicks() + 6000u;
+        } else if (!stale && !cache.count(id)) {
             if (cache.size() >= (gIsQlaunch ? 6u : MAX)) {  // descarta o usado ha mais tempo (protegendo curId)
                 auto old = cache.end();
                 for (auto i = cache.begin(); i != cache.end(); ++i) {
@@ -3735,10 +4070,24 @@ struct Logos {
                     cache.erase(old);
                 }
             }
-            int sw = s ? s->w : 0, sh = s ? s->h : 0;
-            SDL_Texture* tex = textureFromSurface(s);
-            if (tex) dims[tex] = {sw, sh};
-            cache[id] = {tex, gFrame};
+            if (s) {
+                int sw = s->w, sh = s->h;
+                SDL_Texture* tex = textureFromSurface(s);
+                if (!tex) {
+                    trim(curId, 1u);
+                    tex = textureFromSurface(s);
+                }
+                if (tex) {
+                    dims[tex] = {sw, sh};
+                    cache[id] = {tex, gFrame};
+                    failedUntil.erase(id);
+                } else {
+                    failedUntil[id] = SDL_GetTicks() + 3000u;
+                }
+            } else {
+                cache[id] = {nullptr, gFrame};
+                failedUntil.erase(id);
+            }
         }
         if (s) SDL_FreeSurface(s);
     }
@@ -3752,9 +4101,11 @@ struct Logos {
                 if (surf) SDL_FreeSurface(surf);
                 surf = nullptr;
                 hasDone = false;
+                doneFailed = false;
             }
             SDL_UnlockMutex(mtx);
         }
+        failedUntil.erase(id);
         auto it = cache.find(id);
         if (it == cache.end()) return;
         if (it->second.tex) {
@@ -3764,6 +4115,22 @@ struct Logos {
         cache.erase(it);
     }
 
+    void trim(u64 curId, size_t maxKeep) {
+        while (cache.size() > maxKeep) {
+            auto old = cache.end();
+            for (auto i = cache.begin(); i != cache.end(); ++i) {
+                if (curId && i->first == curId) continue;
+                if (old == cache.end() || i->second.used < old->second.used) old = i;
+            }
+            if (old == cache.end()) break;
+            if (old->second.tex) {
+                dims.erase(old->second.tex);
+                SDL_DestroyTexture(old->second.tex);
+            }
+            cache.erase(old);
+        }
+    }
+
     void clearMemory() {
         if (mtx) {
             SDL_LockMutex(mtx);
@@ -3771,8 +4138,10 @@ struct Logos {
             wanted = 0;
             if (surf) { SDL_FreeSurface(surf); surf = nullptr; }
             hasDone = false;
+            doneFailed = false;
             SDL_UnlockMutex(mtx);
         }
+        failedUntil.clear();
         for (auto& e : cache)
             if (e.second.tex) SDL_DestroyTexture(e.second.tex);
         cache.clear();
@@ -3821,28 +4190,45 @@ static void pollJob() {
         remove(bak.c_str());
         if (!old.empty()) rename(old.c_str(), bak.c_str());
         remove(final.c_str());
-        if (rename(gJob.dest.c_str(), final.c_str()) != 0) {
-            if (!old.empty()) rename(bak.c_str(), old.c_str());
+        bool moved = (rename(gJob.dest.c_str(), final.c_str()) == 0);
+        if (!moved) {
+            moved = copyFileStream(gJob.dest, final);
             remove(gJob.dest.c_str());
+        }
+        if (!moved) {
+            if (!old.empty()) rename(bak.c_str(), old.c_str());
             app.showToast("Não foi possível salvar a imagem no cartão SD");
             return;
         }
         for (const char* e : {".png", ".jpg", ".jpeg", ".webp"})
             if (ext != e) remove((dir + "/" + stem + e).c_str());
-        remove(bak.c_str());
         if (gJob.logo) {
+            remove(bak.c_str());
             gLogos.drop(it.id);
             gLogos.request(it.id);
+            app.selTime = std::max(app.selTime, 0.25f);
+            app.showToast("Logo aplicado");
         } else if (gJob.hero) {
+            remove(bak.c_str());
             remove((std::string(CACHE_DIR "/") + titleHex(it.id) + "_bg.jpg").c_str());
             gWalls.invalidate(it.id, app.bgCur, app.bgPrev);
             gWalls.request(it.id, true);
+            app.selTime = std::max(app.selTime, 0.25f);
+            app.showToast("Fundo aplicado");
         } else {
             if (app.bgCur == it.blur) app.bgCur = nullptr;
             if (app.bgPrev == it.blur) app.bgPrev = nullptr;
             loadIcon(it);
+            if (!it.icon && !old.empty()) {
+                remove(final.c_str());
+                rename(bak.c_str(), old.c_str());
+                loadIcon(it);
+                app.showToast("Falha ao aplicar capa");
+            } else {
+                remove(bak.c_str());
+                app.showToast("Capa aplicada");
+            }
         }
-        app.showToast("Imagem aplicada");
     } else {
         app.art.swap(gJob.results);
         if (!gJob.games.empty()) app.artGames = gJob.games;
@@ -4901,9 +5287,11 @@ static void update(float dt) {
     // Adia upload/descarte de texturas e leitura em SD enquanto a animacao de rolagem esta acontecendo
     if (gAllowHomeArtwork && !scrolling && app.selTime >= 0.16f) gLogos.poll(g ? g->id : 0);
     if (app.screen == SCR_HOME && gTheme != 1 && !app.grid && g && !scrolling && app.selTime > 0.24f) {
-        // carrega o logo atual e depois os vizinhos, um de cada vez
+        // carrega o logo atual e depois os vizinhos (sob pressao de memoria, somente o atual)
+        const int maxCheck = gLowMemoryMode ? 1 : 3;
         const int order[3] = {app.game, app.game + 1, app.game - 1};
-        for (int i : order) {
+        for (int k = 0; k < maxCheck; k++) {
+            int i = order[k];
             if (i < 0 || i >= (int)gView.size()) continue;
             SDL_Texture* t;
             if (!gLogos.get(gItems[gView[i]].id, t)) {
@@ -4918,11 +5306,11 @@ static void update(float dt) {
     if (g) {
         // solicita o wallpaper apos a selecao assentar para manter 60 FPS constantes na rolagem
         if (app.screen == SCR_HOME && gTheme != 1 && !scrolling &&
-            (app.selTime > 0.28f || (!gWalls.get(g->id) && gWalls.pending != g->id && app.selTime > 0.10f)))
+            (app.selTime > 0.24f || (!gWalls.get(g->id) && !gWalls.isPending(g->id) && app.selTime > 0.08f)))
             gWalls.request(g->id);
         want = gWalls.get(g->id);
         if (!want) {
-            const bool loadingThis = (gWalls.pending == g->id) && !gWalls.isFailed(g->id);
+            const bool loadingThis = gWalls.isPending(g->id) && !gWalls.isFailed(g->id);
             if (loadingThis) want = app.bgCur;  // nao borra o fundo enquanto o wallpaper real carrega
             else if (app.bgCur && app.selTime < 0.70f && !gWalls.isFailed(g->id)) want = app.bgCur;
             else want = g->blur;
@@ -5071,11 +5459,11 @@ static float easeOutCubic(float t) {
     return 1.0f - inv * inv * inv;
 }
 
-static void drawBgLayer(SDL_Texture* t, float alpha, float offset) {
-    if (!t || alpha <= 0) return;
+static bool drawBgLayer(SDL_Texture* t, float alpha, float offset) {
+    if (!t || alpha <= 0) return false;
     int tw = 0, th = 0;
     if (!gWalls.getDims(t, tw, th)) {
-        if (SDL_QueryTexture(t, nullptr, nullptr, &tw, &th) != 0 || tw <= 0 || th <= 0) return;
+        if (SDL_QueryTexture(t, nullptr, nullptr, &tw, &th) != 0 || tw <= 0 || th <= 0) return false;
     }
     SDL_FRect uv = coverUVDims(tw, th, SCREEN_W, SCREEN_H);
     SDL_Rect src = {(int)(uv.x * tw), (int)(uv.y * th), std::max(1, (int)(uv.w * tw)), std::max(1, (int)(uv.h * th))};
@@ -5090,13 +5478,32 @@ static void drawBgLayer(SDL_Texture* t, float alpha, float offset) {
     SDL_SetTextureColorMod(t, 255, 255, 255);
     SDL_RenderCopyF(gRen, t, &src, &dst);
     SDL_SetTextureAlphaMod(t, 255);
+    return true;
 }
 
 static void renderBackground() {
     if (gTheme == 1) { drawAtmosphere(); return; }
-    if (!app.bgCur || app.bgT < 1) drawAtmosphere();
-    if (app.bgT < 1) drawBgLayer(app.bgPrev, 1.0f, app.parallax * 0.3f);
-    drawBgLayer(app.bgCur, app.bgT, app.parallax);
+    bool curValid = false;
+    if (app.bgCur) {
+        int tw = 0, th = 0;
+        curValid = gWalls.getDims(app.bgCur, tw, th) ||
+                   (SDL_QueryTexture(app.bgCur, nullptr, nullptr, &tw, &th) == 0 && tw > 0 && th > 0);
+    }
+    bool prevValid = false;
+    if (app.bgT < 1.0f && app.bgPrev) {
+        int tw = 0, th = 0;
+        prevValid = gWalls.getDims(app.bgPrev, tw, th) ||
+                    (SDL_QueryTexture(app.bgPrev, nullptr, nullptr, &tw, &th) == 0 && tw > 0 && th > 0);
+    }
+    // Sem wallpaper nem fundo anterior valido: desenha a atmosfera PS5 limpa (sem vinheta escura).
+    if (!curValid && !prevValid) {
+        drawAtmosphere();
+        return;
+    }
+    if (!curValid || app.bgT < 1.0f) drawAtmosphere();
+    bool drewPrev = prevValid ? drawBgLayer(app.bgPrev, 1.0f, app.parallax * 0.3f) : false;
+    bool drewCur = curValid ? drawBgLayer(app.bgCur, app.bgT, app.parallax) : false;
+    if (!drewCur && !drewPrev) return;
     if (gTheme == 2) {
         // Vinheta suave apenas no topo e na base para manter o centro da arte bem visivel
         gradientQuad(0, 0, SCREEN_W, 130, rgba(4, 8, 12, 185), rgba(4, 8, 12, 185), rgba(4, 8, 12, 0), rgba(4, 8, 12, 0));
@@ -6593,10 +7000,23 @@ int main(int argc, char** argv) {
                 if (menuFrames == 30) heapAvailable("Covers window");
                 if (menuFrames == 120) heapAvailable("Menu frame 120");
             }
-            if (gIsQlaunch && gAllowHomeArtwork && !scrollingNow && (firstFrame || (gFrame % 60 == 0)) &&
-                heapAvailable() < 32u * 1024 * 1024) {
-                heapAvailable("Low memory, pausing artwork");
-                gAllowHomeArtwork = false;
+            if (gIsQlaunch && !scrollingNow && (firstFrame || (gFrame % 60 == 0))) {
+                const size_t freeHeap = heapAvailable();
+                const u64 curId = current() ? current()->id : 0;
+                if (!gLowMemoryMode && freeHeap < 16u * 1024 * 1024) {
+                    heapAvailable("Low memory, trimming artwork cache");
+                    gLowMemoryMode = true;
+                    gWalls.lowMem.store(true, std::memory_order_relaxed);
+                    gWalls.trim(app.bgCur, app.bgPrev, curId, 2u);
+                    gLogos.trim(curId, 2u);
+                } else if (gLowMemoryMode && freeHeap >= 22u * 1024 * 1024) {
+                    heapAvailable("Memory recovered, resuming full artwork");
+                    gLowMemoryMode = false;
+                    gWalls.lowMem.store(false, std::memory_order_relaxed);
+                } else if (gLowMemoryMode && freeHeap < 12u * 1024 * 1024) {
+                    gWalls.trim(app.bgCur, app.bgPrev, curId, 1u);
+                    gLogos.trim(curId, 1u);
+                }
             }
             if (firstFrame) {
                 bootLog("First UI present returned");
