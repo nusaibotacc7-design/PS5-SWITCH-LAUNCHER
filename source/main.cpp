@@ -873,12 +873,12 @@ struct Audio {
             if (gIsQlaunch && heapAvailable() < needBytes + 8u * 1024 * 1024) return;
             ambientPcm.resize(samples);
             const float chords[4][5] = {
-                {73.42f, 110.00f, 146.83f, 185.00f, 277.18f},  // Dmaj7
-                {61.74f, 123.47f, 146.83f, 185.00f, 220.00f},  // Bm7
-                {98.00f, 123.47f, 146.83f, 185.00f, 293.66f},  // Gmaj7
-                {55.00f, 110.00f, 164.81f, 246.94f, 277.18f}   // Aadd9
+                {65.41f, 98.00f, 130.81f, 164.81f, 196.00f},  // C
+                {55.00f, 110.00f, 130.81f, 164.81f, 220.00f},  // Am
+                {87.31f, 130.81f, 174.61f, 220.00f, 261.63f},  // F
+                {65.41f, 98.00f, 146.83f, 164.81f, 196.00f}    // Cadd9
             };
-            const float shimmer[4] = {554.37f, 440.00f, 493.88f, 659.25f};
+            const float shimmer[4] = {392.00f, 329.63f, 349.23f, 392.00f};
             float cf[4][5];
             float sf[4];
             for (int m = 0; m < 4; m++) {
@@ -914,7 +914,7 @@ struct Audio {
                             slowLfo[ch][k] = 0.62f + 0.38f * std::sin(twoPiOverLen * (k + 1) * t + k * 1.3f + ch * 1.15f);
                         for (int m = 0; m < 4; m++) {
                             float sEnv = 0.5f + 0.5f * std::sin(twoPiOverLen * 2.0f * t + m * 1.57f + ch * 0.9f);
-                            shimGain[ch][m] = 0.006f + 0.011f * sEnv * sEnv;
+                            shimGain[ch][m] = 0.001f * sEnv;
                         }
                     }
                 }
@@ -1043,7 +1043,6 @@ struct Audio {
         if (!bgm.empty()) music = Mix_LoadMUS(bgm.c_str());
         if (!music && s16) {
             synthAmbient();
-            if (gTheme == 0 && !ambientPcm.empty()) addBells();
             if (!ambientPcm.empty())
                 ambient = Mix_QuickLoad_RAW((Uint8*)ambientPcm.data(), (Uint32)(ambientPcm.size() * sizeof(Sint16)));
         }
@@ -1108,26 +1107,6 @@ struct Audio {
             loadBgm();
         } else {
             startLoadedMusic();
-        }
-    }
-
-    // Notas de sino esparsas sobre o pad; a cauda da volta ao inicio (loop sem emenda)
-    void addBells() {
-        const size_t frames = ambientPcm.size() / channels;
-        if (!frames) return;
-        const float notes[8] = {739.99f, 880.00f, 587.33f, 739.99f, 493.88f, 587.33f, 659.25f, 554.37f};
-        const int tail = (int)(rate * 2.5f);
-        for (int n = 0; n < 8; n++) {
-            const size_t start = frames * n / 8 + rate / 2;
-            for (int i = 0; i < tail; i++) {
-                const float t = (float)i / rate;
-                const float env = std::min(1.0f, t * 60.0f) * std::exp(-2.2f * t) * (1.0f - (float)i / tail);
-                const float v = std::sin(2.0f * PI_F * notes[n] * t) * env * 1300.0f;
-                for (int c = 0; c < channels; c++) {
-                    Sint16& d = ambientPcm[((start + i) % frames) * channels + c];
-                    d = (Sint16)clampf(d + v, -32000.0f, 32000.0f);
-                }
-            }
         }
     }
 
@@ -2133,6 +2112,38 @@ struct Wallpapers {
         thread.start(gIsQlaunch, run, "wallpapers", 512 * 1024, this);
     }
 
+    // Carrega na hora um fundo que ja esta no SD (escolhido ou em cache), sem quadro intermediario
+    void loadNow(u64 id, SDL_Texture* cur, SDL_Texture* prev) {
+        if (!gAllowHomeArtwork || !mtx || id == 0 || textures.count(id) || isFailed(id)) return;
+        SDL_LockMutex(mtx);
+        const bool busy = wanted == id || activeId.load(std::memory_order_relaxed) == id;
+        SDL_UnlockMutex(mtx);
+        if (busy) return;  // a outra thread ja esta lendo este arquivo
+        const std::string hex = titleHex(id);
+        std::string src = findMediaFile(std::string(MEDIA_DIR "/") + hex, "bg");
+        if (src.empty()) src = std::string(CACHE_DIR "/") + hex + "_bg.jpg";
+        if (!fileExists(src)) return;
+        bool oom = false;
+        SDL_Surface* img = loadCached(src, std::string(CACHE_DIR "/") + hex + "_bg.raw",
+                                      lowMem.load(std::memory_order_relaxed), oom);
+        SDL_Texture* t = img ? upload(img) : nullptr;
+        if (img && !t) {  // sem memoria: libera os outros fundos e tenta de novo
+            trim(cur, prev, id, 1u);
+            for (auto* x : spare) SDL_DestroyTexture(x);
+            spare.clear();
+            t = upload(img);
+        }
+        if (t) {
+            textures[id] = t;
+            dims[t] = {img->w, img->h};
+            order.push_back(id);
+            trim(cur, prev, id, lowMem.load(std::memory_order_relaxed) ? 2u : (gIsQlaunch ? 3u : 8u));
+        } else {
+            failedUntil[id] = SDL_GetTicks() + 8000u;
+        }
+        if (img) SDL_FreeSurface(img);
+    }
+
     void request(u64 id, bool force = false) {
         if (!gAllowHomeArtwork || !thread || !mtx || id == 0) return;
         if (force) failedUntil.erase(id);
@@ -2270,7 +2281,7 @@ struct Wallpapers {
         textures[r.id] = t;
         dims[t] = {sw, sh};
         order.push_back(r.id);
-        const size_t maxKeep = lowMem.load(std::memory_order_relaxed) ? 2u : (gIsQlaunch ? 2u : 8u);
+        const size_t maxKeep = lowMem.load(std::memory_order_relaxed) ? 2u : (gIsQlaunch ? 3u : 8u);
         trim(cur, prev, curId, maxKeep);
     }
 
@@ -4287,7 +4298,10 @@ struct Logos {
                     const std::string raw = std::string(CACHE_DIR "/") + titleHex(id) + "_logo.raw";
                     s = readRaw(p, raw);
                     if (!s) {
-                        s = shrink(IMG_Load(p.c_str()), 640);
+                        SDL_Surface* orig = IMG_Load(p.c_str());
+                        SDL_Surface* rgbaImg = orig ? SDL_ConvertSurfaceFormat(orig, SDL_PIXELFORMAT_RGBA32, 0) : nullptr;
+                        if (orig) SDL_FreeSurface(orig);
+                        s = shrink(rgbaImg, 640);
                         writeRaw(p, raw, s);
                     }
                     if (!s) decodeFailed = true;
@@ -4493,6 +4507,8 @@ static void pollJob() {
         const char* stem = gJob.logo ? "logo" : gJob.hero ? "bg" : "cover";
         std::string ext = gJob.ext.empty() ? ".png" : gJob.ext;
         std::string final = dir + "/" + stem + ext;
+        // apaga o cache decodificado antigo para a nova imagem aparecer
+        remove((std::string(CACHE_DIR "/") + titleHex(it.id) + (gJob.logo ? "_logo.raw" : gJob.hero ? "_bg.raw" : "_cover.raw")).c_str());
         // Guarda a imagem antiga ate a nova estar salva, para ela nao sumir em caso de falha.
         const std::string old = findMediaFile(dir, stem);
         const std::string bak = dir + "/" + stem + ".bak";
@@ -5694,17 +5710,13 @@ static void update(float dt) {
         gWalls.poll(app.bgCur, app.bgPrev, g ? g->id : 0);
     SDL_Texture* want = nullptr;
     if (g) {
+        if (app.screen == SCR_HOME && gTheme != 1) gWalls.loadNow(g->id, app.bgCur, app.bgPrev);
         // solicita o wallpaper apos a selecao assentar para manter 60 FPS constantes na rolagem
         if (app.screen == SCR_HOME && gTheme != 1 && !scrolling &&
             (app.selTime > 0.12f || (!gWalls.get(g->id) && !gWalls.isPending(g->id) && app.selTime > 0.08f)))
             gWalls.request(g->id);
         want = gWalls.get(g->id);
-        if (!want) {
-            const bool loadingThis = gWalls.isPending(g->id) && !gWalls.isFailed(g->id);
-            if (loadingThis) want = app.bgCur;  // nao borra o fundo enquanto o wallpaper real carrega
-            else if (app.bgCur && app.selTime < 0.70f && !gWalls.isFailed(g->id)) want = app.bgCur;
-            else want = g->blur;
-        }
+        if (!want && gWalls.isFailed(g->id)) want = g->blur;  // arte do jogo so quando nao existe fundo
     }
     if (want != app.bgCur) {
         app.bgPrev = app.bgCur;
@@ -6068,9 +6080,9 @@ static void renderCarousel() {
     float nx = anchor + big + 14 + (1.0f - in) * 8.0f;
     float ny = top + big - 24;
     float badgeA = in * rowAlpha;
-    const float badgeW = g.kind == K_GAME ? (float)textWidth("Nintendo Switch", 13, true) + 14 : 44.0f;
+    const float badgeW = g.kind == K_GAME ? 44.0f : 44.0f;
     fillRounded({nx, ny + 1, badgeW, 20}, 4, rgba(255, 255, 255, (int)(242 * badgeA)));
-    drawText(g.kind == K_GAME ? "Nintendo Switch" : g.kind == K_BREW ? "HB" : "APP", nx + badgeW / 2, ny + 2, 13, rgba(12, 15, 24, (int)(255 * badgeA)), 1, true, false);
+    drawText(g.kind == K_GAME ? "NSW" : g.kind == K_BREW ? "HB" : "APP", nx + badgeW / 2, ny + 2, 13, rgba(12, 15, 24, (int)(255 * badgeA)), 1, true, false);
     drawText(lastNameEll, nx + badgeW + 10, ny - 2, 20, rgba(242, 245, 252, (int)(238 * badgeA)), 0, false, false);
 }
 
@@ -6423,9 +6435,9 @@ static void renderModernTop() {
         modNameW = (float)textWidth(ellModName, 19, true);
     }
     drawText(ellModName, 106, 24, 19, WHITE, 0, true, false);
-    const float nsW = (float)textWidth("Nintendo Switch", 13, true) + 14;
+    const float nsW = 46.0f;
     fillRounded({114 + modNameW, 27, nsW, 18}, 4, rgba(242, 246, 250, 238));
-    drawText("Nintendo Switch", 114 + modNameW + nsW / 2, 27, 13, rgba(16, 24, 30, 255), 1, true, false);
+    drawText("NSW", 114 + modNameW + nsW / 2, 27, 13, rgba(16, 24, 30, 255), 1, true, false);
     drawText(totalPlayTimeStr(), 106, 48, 15, rgba(215, 226, 232, 225), 0, false, false);
 
     // Centro superior: 5 icones circulares translucidos (42x42px)
