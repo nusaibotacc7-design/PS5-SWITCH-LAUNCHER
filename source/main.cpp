@@ -873,12 +873,12 @@ struct Audio {
             if (gIsQlaunch && heapAvailable() < needBytes + 8u * 1024 * 1024) return;
             ambientPcm.resize(samples);
             const float chords[4][5] = {
-                {87.31f, 130.81f, 164.81f, 196.00f, 261.63f},  // Fmaj9
-                {82.41f, 130.81f, 164.81f, 196.00f, 293.66f},  // Cmaj9/E
-                {73.42f, 130.81f, 174.61f, 196.00f, 220.00f},  // Dm11
-                {87.31f, 130.81f, 164.81f, 246.94f, 329.63f}   // Fmaj9#11
+                {73.42f, 110.00f, 146.83f, 185.00f, 277.18f},  // Dmaj7
+                {61.74f, 123.47f, 146.83f, 185.00f, 220.00f},  // Bm7
+                {98.00f, 123.47f, 146.83f, 185.00f, 293.66f},  // Gmaj7
+                {55.00f, 110.00f, 164.81f, 246.94f, 277.18f}   // Aadd9
             };
-            const float shimmer[4] = {523.25f, 659.25f, 587.33f, 783.99f};
+            const float shimmer[4] = {554.37f, 440.00f, 493.88f, 659.25f};
             float cf[4][5];
             float sf[4];
             for (int m = 0; m < 4; m++) {
@@ -996,29 +996,28 @@ struct Audio {
                       {Note(587.33f, 783.99f, 0.0f, 0.12f, 0.14f, 22.0f, 0.008f, 0.08f, 0.12f)},
                       2400.0f, 0.030f, 0.12f, true);
         } else if (s16) {
-            // Timbre PS5 renovado: toque cristalino-aveludado e leve ao navegar
+            // Timbre leve e espacial: toques curtos, aveludados, com cauda suave em estereo
             if (!chunk[SFX_MOVE])
-                synth(pcm[SFX_MOVE], 0.046f,
-                      {Note(587.33f, 392.00f, 0.000f, 0.036f, 0.18f, 76.0f, 0.0018f, 0.06f, 0.04f),
-                       Note(1174.66f, 880.00f, 0.000f, 0.022f, 0.055f, 115.0f, 0.0015f, 0.02f, 0.0f)},
-                      2400.0f, 0.010f, 0.05f, false);
+                synth(pcm[SFX_MOVE], 0.11f,
+                      {Note(1318.51f, 1174.66f, 0.000f, 0.028f, 0.085f, 120.0f, 0.0025f, 0.02f, 0.10f),
+                       Note(659.25f, 587.33f, 0.000f, 0.050f, 0.070f, 70.0f, 0.004f, 0.02f, 0.0f)},
+                      3200.0f, 0.024f, 0.16f, true);
             if (!chunk[SFX_SELECT])
-                synth(pcm[SFX_SELECT], 0.58f,
-                      {Note(392.00f, 392.00f, 0.000f, 0.46f, 0.13f, 7.2f, 0.006f, 0.12f, 0.08f),
-                       Note(493.88f, 493.88f, 0.018f, 0.44f, 0.105f, 8.0f, 0.007f, 0.09f, 0.05f),
-                       Note(587.33f, 587.33f, 0.036f, 0.46f, 0.095f, 8.5f, 0.008f, 0.07f, 0.04f),
-                       Note(783.99f, 783.99f, 0.056f, 0.48f, 0.072f, 9.2f, 0.010f, 0.04f, 0.0f)},
-                      2450.0f, 0.060f, 0.24f, true);
+                synth(pcm[SFX_SELECT], 0.90f,
+                      {Note(523.25f, 523.25f, 0.000f, 0.60f, 0.095f, 6.0f, 0.012f, 0.05f, 0.06f),
+                       Note(783.99f, 783.99f, 0.045f, 0.62f, 0.075f, 6.5f, 0.014f, 0.03f, 0.03f),
+                       Note(1567.98f, 1567.98f, 0.090f, 0.55f, 0.035f, 8.0f, 0.020f, 0.01f, 0.0f)},
+                      3400.0f, 0.085f, 0.34f, true);
             if (!chunk[SFX_BACK])
-                synth(pcm[SFX_BACK], 0.20f,
-                      {Note(329.63f, 220.00f, 0.000f, 0.145f, 0.18f, 22.0f, 0.004f, 0.07f, 0.04f),
-                       Note(261.63f, 174.61f, 0.022f, 0.155f, 0.11f, 24.0f, 0.005f, 0.04f, 0.0f)},
-                      1150.0f, 0.026f, 0.10f, false);
+                synth(pcm[SFX_BACK], 0.36f,
+                      {Note(659.25f, 493.88f, 0.000f, 0.16f, 0.095f, 20.0f, 0.008f, 0.03f, 0.06f),
+                       Note(329.63f, 246.94f, 0.020f, 0.20f, 0.075f, 18.0f, 0.010f, 0.02f, 0.0f)},
+                      2000.0f, 0.050f, 0.22f, true);
             if (!chunk[SFX_TAB])
-                synth(pcm[SFX_TAB], 0.26f,
-                      {Note(293.66f, 440.00f, 0.000f, 0.16f, 0.12f, 16.0f, 0.010f, 0.08f, 0.26f),
-                       Note(587.33f, 880.00f, 0.020f, 0.19f, 0.060f, 18.0f, 0.012f, 0.04f, 0.0f)},
-                      2100.0f, 0.042f, 0.18f, true);
+                synth(pcm[SFX_TAB], 0.45f,
+                      {Note(392.00f, 783.99f, 0.000f, 0.26f, 0.070f, 10.0f, 0.040f, 0.03f, 0.35f),
+                       Note(1174.66f, 1567.98f, 0.050f, 0.24f, 0.030f, 12.0f, 0.040f, 0.01f, 0.0f)},
+                      3000.0f, 0.070f, 0.28f, true);
         }
         if (s16) {
             for (int i = 0; i < SFX_COUNT; i++)
@@ -1040,10 +1039,11 @@ struct Audio {
         }
         bootLog("Music assets");
         std::string bgm = findSfx((std::string(themeDir()) + "bgm.ogg").c_str());
-        if (bgm.empty()) bgm = findSfx("bgm.ogg");
+        if (bgm.empty() && gTheme != 0) bgm = findSfx("bgm.ogg");
         if (!bgm.empty()) music = Mix_LoadMUS(bgm.c_str());
         if (!music && s16) {
             synthAmbient();
+            if (gTheme == 0 && !ambientPcm.empty()) addBells();
             if (!ambientPcm.empty())
                 ambient = Mix_QuickLoad_RAW((Uint8*)ambientPcm.data(), (Uint32)(ambientPcm.size() * sizeof(Sint16)));
         }
@@ -1108,6 +1108,26 @@ struct Audio {
             loadBgm();
         } else {
             startLoadedMusic();
+        }
+    }
+
+    // Notas de sino esparsas sobre o pad; a cauda da volta ao inicio (loop sem emenda)
+    void addBells() {
+        const size_t frames = ambientPcm.size() / channels;
+        if (!frames) return;
+        const float notes[8] = {739.99f, 880.00f, 587.33f, 739.99f, 493.88f, 587.33f, 659.25f, 554.37f};
+        const int tail = (int)(rate * 2.5f);
+        for (int n = 0; n < 8; n++) {
+            const size_t start = frames * n / 8 + rate / 2;
+            for (int i = 0; i < tail; i++) {
+                const float t = (float)i / rate;
+                const float env = std::min(1.0f, t * 60.0f) * std::exp(-2.2f * t) * (1.0f - (float)i / tail);
+                const float v = std::sin(2.0f * PI_F * notes[n] * t) * env * 1300.0f;
+                for (int c = 0; c < channels; c++) {
+                    Sint16& d = ambientPcm[((start + i) % frames) * channels + c];
+                    d = (Sint16)clampf(d + v, -32000.0f, 32000.0f);
+                }
+            }
         }
     }
 
@@ -3026,7 +3046,7 @@ enum Action {
     ACT_SET_MAIN, ACT_SET_NET, ACT_SET_BT, ACT_SET_DATA, ACT_SET_DATA_APP, ACT_APP_DEL_ASK, ACT_APP_DEL_DO,
     ACT_SAVE_DEL_ASK1, ACT_SAVE_DEL_ASK2, ACT_SAVE_DEL_DO,
     ACT_SET_DISPLAY, ACT_SET_TV, ACT_SET_USERS, ACT_SET_SYS, ACT_SET_LAUNCHER,
-    ACT_QHOME_ASK, ACT_QHOME_DO, ACT_APP_RESUME, ACT_APP_CLOSE, ACT_SESSION_AUDIO, ACT_SCREEN_SIZE
+    ACT_QHOME_ASK, ACT_QHOME_DO, ACT_APP_RESUME, ACT_APP_CLOSE, ACT_SESSION_AUDIO, ACT_SCREEN_SIZE, ACT_CC_NOTIF, ACT_CC_RECENT, ACT_CC_GOTO, ACT_CC, ACT_CC_LIB
 };
 
 enum SettingsPage {
@@ -3117,7 +3137,10 @@ struct App {
     int rumbleCount = 0;
     std::string ctrlMsg;
 
+    std::vector<std::string> notices;
     void showToast(const std::string& s) {
+        notices.insert(notices.begin(), s);
+        if (notices.size() > 6) notices.pop_back();
         toast = s;
         toastTime = 3.5f;
     }
@@ -3219,6 +3242,42 @@ static void openFullMenu(SettingsPage page, const std::string& title, const std:
     app.menu.sel = std::max(0, std::min(sel, std::max(0, (int)items.size() - 1)));
     app.settingsAnim = 0.0f;
     app.settingsEnter = 0.0f;
+}
+
+static void openControlCenter();
+static void openNotices() {
+    std::vector<std::string> info = app.notices;
+    if (info.empty()) info.push_back("Nenhuma notificação");
+    openFullMenu(SET_NONE, "Notificações", info, {{"Voltar", ACT_CC}});
+}
+static void openRecents() {
+    std::vector<MenuItem> items;
+    for (size_t r = 0; r < gRecent.size() && items.size() < 6; r++)
+        for (size_t i = 0; i < gItems.size(); i++)
+            if (gItems[i].key == gRecent[r] && gItems[i].kind == K_GAME && !gItems[i].hidden) {
+                items.push_back({ellipsize(gItems[i].name, 22, false, 640), ACT_CC_GOTO, (int)i});
+                break;
+            }
+    items.push_back({"Voltar", ACT_CC});
+    openFullMenu(SET_NONE, "Jogados recentemente", {}, items);
+}
+static void gotoRecent(int item) {
+    setTab(0);
+    for (size_t v = 0; v < gView.size(); v++)
+        if (gView[v] == item) { app.game = (int)v; app.gameAnim = (float)v; app.focus = FOCUS_GAMES; break; }
+}
+
+// Central de controle (botao -)
+static void openControlCenter() {
+    time_t now = time(nullptr);
+    struct tm* t = localtime(&now);
+    openFullMenu(SET_NONE, "Central de Controle",
+        {format("%02d:%02d   •   Bateria %u%%", t ? t->tm_hour : 0, t ? t->tm_min : 0, (unsigned)cachedBatteryPct())},
+        {{"Início", ACT_CLOSE}, {"Biblioteca de Jogos", ACT_CC_LIB}, {"Jogados recentemente", ACT_CC_RECENT},
+         {"Notificações", ACT_CC_NOTIF}, {"Usuários", ACT_SET_USERS}, {"Música", ACT_MUSIC},
+         {"Som e Tela", ACT_SET_DISPLAY}, {"Bluetooth", ACT_SET_BT}, {"Controles", ACT_CONTROLLERS},
+         {"Configurações", ACT_SET_MAIN}, {"Energia", ACT_POWER}});
+    app.menu.full = false;
 }
 
 static std::string formatBytes(s64 bytes) {
@@ -3689,7 +3748,7 @@ static void openSysSettings(int sel = 0) {
 }
 
 static void openLauncherSettings(int sel = 0) {
-    const char* tNames[3] = {"PS5", "PS4", "Moderno"};
+    const char* tNames[3] = {"Nintendo Switch", "PS4", "Moderno"};
     std::vector<MenuItem> items = {
         {std::string("Tema do launcher: ") + tNames[gTheme % 3], ACT_THEME},
         {sgdbKey().empty() ? "Chave do SteamGridDB: não definida" : "Chave do SteamGridDB: definida", ACT_KEY},
@@ -3778,7 +3837,40 @@ static void showAlbum(int pos) {
     if (s) SDL_FreeSurface(s);
 }
 
+static std::set<std::string> gFav;  // chaves dos jogos favoritos
+static bool gFavTab = false;
+static void loadFav() {
+    gFav.clear();
+    if (FILE* f = fopen(BASE_DIR "/favoritos.txt", "r")) {
+        char b[600];
+        while (fgets(b, sizeof(b), f)) {
+            b[strcspn(b, "\r\n")] = 0;
+            if (b[0]) gFav.insert(b);
+        }
+        fclose(f);
+    }
+}
+static void saveFav() {
+    if (FILE* f = fopen(BASE_DIR "/favoritos.txt", "w")) {
+        for (auto& k : gFav) fprintf(f, "%s\n", k.c_str());
+        fclose(f);
+    }
+}
+// Recarrega a grade na aba atual; sem favoritos, volta para "Sua Coleção"
+static void showLibraryTab(bool fav) {
+    buildView(app.tab);
+    std::vector<int> only;
+    for (int i : gView)
+        if (gFav.count(gItems[i].key)) only.push_back(i);
+    gFavTab = fav && !only.empty();
+    if (gFavTab) gView = only;
+    app.game = 0;
+    app.gameAnim = app.hx = app.hy = 0;
+    app.lastGridPage = -1;
+}
+
 static void setGrid(bool on) {
+    if (on) { loadFav(); gFavTab = false; }
     app.grid = on;
     app.lastGridPage = -1;
     buildView(app.tab);
@@ -4509,6 +4601,11 @@ static void runAction(Action a, int arg) {
     switch (a) {
         case ACT_PLAY: launchGame(); break;
         case ACT_CLOSE: break;
+        case ACT_CC: openControlCenter(); break;
+        case ACT_CC_LIB: setTab(0); if (!gView.empty()) setGrid(true); break;
+        case ACT_CC_NOTIF: openNotices(); break;
+        case ACT_CC_RECENT: openRecents(); break;
+        case ACT_CC_GOTO: gotoRecent(arg); break;
         case ACT_BACK_SET: openSettings(); break;
         case ACT_SET_MAIN: openSettings(); break;
         case ACT_SET_NET: openNetSettings(); break;
@@ -5069,6 +5166,13 @@ static void handleInput(u64 k) {
     }
     if (app.launchTime > 0) return;
 
+    if ((k & HidNpadButton_Minus) && app.screen == SCR_HOME && !app.grid && !app.menu.open && !gJob.busy() &&
+        !app.picker && !app.controllersOpen && !app.screenSizeOpen && app.albumPos < 0) {
+        gAudio.play(SFX_SELECT);
+        openControlCenter();
+        return;
+    }
+
     if (gJob.busy()) {
         if (b) SDL_AtomicSet(&gJob.cancel, 1);
         return;
@@ -5184,6 +5288,11 @@ static void handleInput(u64 k) {
     }
     if (app.menu.open) {
         int n = (int)app.menu.items.size();
+        if (app.menu.title == "Central de Controle") {
+            if (left && app.menu.sel > 0) { app.menu.sel--; gAudio.play(SFX_MOVE); }
+            if (right && app.menu.sel < n - 1) { app.menu.sel++; gAudio.play(SFX_MOVE); }
+            up = dn = false;
+        }
         if (up && app.menu.sel > 0) { app.menu.sel--; gAudio.play(SFX_MOVE); }
         if (dn && app.menu.sel < n - 1) { app.menu.sel++; gAudio.play(SFX_MOVE); }
         if ((left || right) && n && app.menu.items[app.menu.sel].slider >= 0) {
@@ -5311,7 +5420,21 @@ static void handleInput(u64 k) {
     }
     if (app.grid) {
         int n = (int)gView.size();
-        if (b) { setGrid(false); gAudio.play(SFX_BACK); }
+        if (b) { gFavTab = false; setGrid(false); gAudio.play(SFX_BACK); }
+        else if (k & (HidNpadButton_L | HidNpadButton_R)) {
+            const bool want = (k & HidNpadButton_R) != 0;
+            showLibraryTab(want);
+            if (want && !gFavTab) app.showToast("Nenhum favorito ainda");
+            gAudio.play(SFX_TAB);
+        }
+        else if ((k & HidNpadButton_Minus) && current()) {
+            const std::string key = current()->key;
+            if (!gFav.erase(key)) gFav.insert(key);
+            saveFav();
+            app.showToast(gFav.count(key) ? "Adicionado aos favoritos" : "Removido dos favoritos");
+            if (gFavTab) showLibraryTab(true);
+            gAudio.play(SFX_SELECT);
+        }
         else if ((k & HidNpadButton_X) && current()) openOptions();
         else if (left) selectGame(app.game - 1);
         else if (right) selectGame(app.game + 1);
@@ -5785,7 +5908,7 @@ static void renderBackground() {
         drawAtmosphere();
         return;
     }
-    if (!curValid || app.bgT < 1.0f) drawAtmosphere();
+    drawAtmosphere();  // base: evita tela preta se a arte falhar ou for transparente
     bool drewPrev = prevValid ? drawBgLayer(app.bgPrev, 1.0f, app.parallax * 0.3f) : false;
     bool drewCur = curValid ? drawBgLayer(app.bgCur, app.bgT, app.parallax) : false;
     if (!drewCur && !drewPrev) return;
@@ -5945,9 +6068,10 @@ static void renderCarousel() {
     float nx = anchor + big + 14 + (1.0f - in) * 8.0f;
     float ny = top + big - 24;
     float badgeA = in * rowAlpha;
-    fillRounded({nx, ny + 1, 44, 20}, 4, rgba(255, 255, 255, (int)(242 * badgeA)));
-    drawText(g.kind == K_GAME ? "NSW" : g.kind == K_BREW ? "HB" : "APP", nx + 22, ny + 2, 13, rgba(12, 15, 24, (int)(255 * badgeA)), 1, true, false);
-    drawText(lastNameEll, nx + 54, ny - 2, 20, rgba(242, 245, 252, (int)(238 * badgeA)), 0, false, false);
+    const float badgeW = g.kind == K_GAME ? (float)textWidth("Nintendo Switch", 13, true) + 14 : 44.0f;
+    fillRounded({nx, ny + 1, badgeW, 20}, 4, rgba(255, 255, 255, (int)(242 * badgeA)));
+    drawText(g.kind == K_GAME ? "Nintendo Switch" : g.kind == K_BREW ? "HB" : "APP", nx + badgeW / 2, ny + 2, 13, rgba(12, 15, 24, (int)(255 * badgeA)), 1, true, false);
+    drawText(lastNameEll, nx + badgeW + 10, ny - 2, 20, rgba(242, 245, 252, (int)(238 * badgeA)), 0, false, false);
 }
 
 static void renderCard(SDL_FRect r, bool focused, const std::string& title) {
@@ -6005,7 +6129,17 @@ static void renderDetails() {
     float in = easeOutCubic(app.selTime * 3.4f) * wake;
     float slideX = (1.0f - in) * 16.0f;
 
-    if (g.kind == K_LIBRARY) return;
+    if (g.kind == K_LIBRARY) {
+        // Previa da biblioteca: total de jogos e uma fileira de capas
+        int total = 0;
+        for (const Item& it : gItems) {
+            if (it.kind != K_GAME || it.hidden) continue;
+            if (total < 6) drawCard(it, {172.0f + total * 184.0f + slideX, 440.0f + shift, 172.0f, 172.0f}, 8, in);
+            total++;
+        }
+        drawText(format("Todos: %d", total), 172.0f + slideX, 405.0f + shift, 18, rgba(225, 232, 245, (int)(230 * in)), 0, false, false);
+        return;
+    }
     static u64 cachedId = 0;
     static int cachedScalePct = 0;
     static std::string cachedTitle38, cachedSub, cachedHex;
@@ -6103,6 +6237,9 @@ static void renderGrid() {
     }
     drawText(app.tab == 1 ? "Mídia" : app.tab == 2 ? "Homebrews" : "Biblioteca de Jogos", 140, 30, 30, WHITE);
     drawText(format("Todos: %d", (int)gView.size()), 1140, 40, 19, rgba(200, 204, 220, 255), 2);
+    drawText("L  Sua Coleção", 560, 40, 20, gFavTab ? rgba(130, 136, 155, 255) : WHITE, 0, !gFavTab);
+    drawText("Favoritos  R", 760, 40, 20, gFavTab ? WHITE : rgba(130, 136, 155, 255), 0, gFavTab);
+    drawText("−  Favoritar", 1140, 66, 15, rgba(160, 166, 184, 255), 2);
     int n = (int)gView.size(), first = app.game / 18 * 18;
     float x0 = 140, y0 = 92 + 40 * (1 - app.enter), step = 170;
     for (int i = first; i < n && i < first + 18; i++) {
@@ -6286,8 +6423,9 @@ static void renderModernTop() {
         modNameW = (float)textWidth(ellModName, 19, true);
     }
     drawText(ellModName, 106, 24, 19, WHITE, 0, true, false);
-    fillRounded({114 + modNameW, 27, 46, 18}, 4, rgba(242, 246, 250, 238));
-    drawText("NSW", 137 + modNameW, 27, 13, rgba(16, 24, 30, 255), 1, true, false);
+    const float nsW = (float)textWidth("Nintendo Switch", 13, true) + 14;
+    fillRounded({114 + modNameW, 27, nsW, 18}, 4, rgba(242, 246, 250, 238));
+    drawText("Nintendo Switch", 114 + modNameW + nsW / 2, 27, 13, rgba(16, 24, 30, 255), 1, true, false);
     drawText(totalPlayTimeStr(), 106, 48, 15, rgba(215, 226, 232, 225), 0, false, false);
 
     // Centro superior: 5 icones circulares translucidos (42x42px)
@@ -6496,7 +6634,61 @@ static void renderPicker() {
     drawHints({{GLYPH_A, "Aplicar"}, {GLYPH_X, "Buscar outro nome"}, {GLYPH_Y, "Capa/Fundo/Logo"}, {GLYPH_B, "Voltar"}});
 }
 
+static void renderControlCenter() {
+    shade(190);
+    const SDL_Color W = rgba(255, 255, 255, 255), G = rgba(170, 176, 190, 255);
+    time_t now = time(nullptr);
+    struct tm* t = localtime(&now);
+    drawText(format("%u%%", (unsigned)cachedBatteryPct()), 1100, 74, 18, G, 2);
+    drawText(format("%02d:%02d", t ? t->tm_hour : 0, t ? t->tm_min : 0), 1200, 70, 26, W, 2);
+    const Item* seen = current();
+    const Item* played = nullptr;
+    if (!gRecent.empty())
+        for (const Item& it : gItems)
+            if (it.key == gRecent[0] && !it.hidden) { played = &it; break; }
+    const char* head[4] = {"Reproduzindo agora", "Visto recentemente", "Jogado recentemente", "Notificações"};
+    const std::string body[4] = {"Música do menu", seen ? seen->name : "Nada ainda", played ? played->name : "Nada ainda",
+                                 app.notices.empty() ? "Nenhuma notificação" : app.notices[0]};
+    for (int i = 0; i < 4; i++) {
+        const float x = 32.0f + i * 308.0f;
+        fillRounded({x, 155, 292, 343}, 16, rgba(28, 31, 42, 245));
+        const Item* g = i == 1 ? seen : i == 2 ? played : nullptr;
+        if (g) drawCard(*g, {x, 155, 292, 220}, 14, 1.0f);
+        else if (i == 0) iconMusicNote(x + 146, 265, W);
+        drawText(head[i], x + 18, 408, 15, G);
+        drawText(ellipsize(body[i], 22, true, 256), x + 18, 434, 22, W, 0, true);
+    }
+    const int n = (int)app.menu.items.size();
+    for (int i = 0; i < n; i++) {
+        const float x = 640.0f + (i - (n - 1) * 0.5f) * 56.0f, y = 630.0f;
+        const bool on = i == app.menu.sel;
+        const SDL_Color c = on ? rgba(14, 16, 24, 255) : W;
+        if (on) {
+            fillCircle(x, y, 25, W);
+            drawText(app.menu.items[i].label, x, 570, 16, W, 1);
+        }
+        switch (app.menu.items[i].action) {
+            case ACT_CLOSE:
+                line(x - 11, y - 1, x, y - 11, 3, c); line(x, y - 11, x + 11, y - 1, 3, c);
+                fillRounded({x - 8, y - 2, 16, 12}, 2, c); break;
+            case ACT_CC_LIB: iconLibraryGrid(x, y, c); break;
+            case ACT_CC_RECENT: iconClockMini(x, y, 11, c); break;
+            case ACT_CC_NOTIF:
+                fillCircle(x, y - 3, 8, c); fillRounded({x - 8, y - 3, 16, 9}, 1, c);
+                fillRounded({x - 11, y + 5, 22, 3}, 1, c); fillCircle(x, y + 11, 3, c); break;
+            case ACT_SET_USERS: iconUserBadge(x, y, c); break;
+            case ACT_MUSIC: iconMusicNote(x, y, c); break;
+            case ACT_SET_DISPLAY: iconSpeaker(x, y, c); break;
+            case ACT_SET_BT: iconBluetooth(x, y, c); break;
+            case ACT_CONTROLLERS: iconSmallPad(x, y, c); break;
+            case ACT_SET_MAIN: iconGear(x, y, c); break;
+            default: iconPower(x, y, c); break;
+        }
+    }
+}
+
 static void renderOverlays() {
+    if (app.menu.open && app.menu.title == "Central de Controle") { renderControlCenter(); return; }
     if (app.albumPos >= 0) {
         shade(255);
         if (app.albumTex) SDL_RenderCopy(gRen, app.albumTex, nullptr, nullptr);
@@ -7048,7 +7240,7 @@ static void loadingScreen(int count) {
     gFrame++;
     SDL_SetRenderDrawColor(gRen, 12, 24, 49, 255);
     SDL_RenderClear(gRen);
-    drawText("PS5Launcher   /   1.0.6", 640, 282, 30, WHITE, 1, true, false);
+    drawText("Nintendo Switch", 640, 282, 30, WHITE, 1, true, false);
     drawText(format("%s   %d", loadStep, count), 640, 358, 21, rgba(158, 211, 255, 255), 1);
     SDL_RenderPresent(gRen);
     if (!pumpEvents()) app.running = false;
@@ -7098,7 +7290,7 @@ int main(int argc, char** argv) {
         SDL_AtomicSet(&gTargetWallW, SCREEN_W);
         SDL_AtomicSet(&gTargetWallH, SCREEN_H);
         bootLog("SDL window");
-        gWindow = SDL_CreateWindow("PS5Launcher", 0, 0, gOutW, gOutH, SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN);
+        gWindow = SDL_CreateWindow("Nintendo Switch", 0, 0, gOutW, gOutH, SDL_WINDOW_SHOWN | SDL_WINDOW_FULLSCREEN);
         bootLog("SDL renderer");
         if (gWindow) gRen = SDL_CreateRenderer(gWindow, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
         if (gWindow && !gRen) gRen = SDL_CreateRenderer(gWindow, -1, SDL_RENDERER_SOFTWARE);
