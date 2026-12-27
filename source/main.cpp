@@ -2038,9 +2038,12 @@ struct Wallpapers {
 
     static SDL_Surface* loadCached(const std::string& src, const std::string& raw, bool compact, bool& outOom) {
         outOom = false;
-        if (SDL_Surface* r = readRaw(src, raw)) return r;
+        if (SDL_Surface* r = readRaw(src, raw)) {
+            if (!compact || r->w <= 960) return r;
+            SDL_FreeSurface(r);  // cache antigo grande demais: refaz menor
+        }
         SDL_Surface* s = loadScaled(src, compact, outOom);
-        if (!compact) writeRaw(src, raw, s);  // nao grava a versao reduzida
+        if (s) writeRaw(src, raw, s);
         return s;
     }
 
@@ -2084,7 +2087,7 @@ struct Wallpapers {
             SDL_UnlockMutex(w->mtx);
             if (SDL_AtomicGet(&w->quit)) break;
             bool outOom = false;
-            bool compact = w->lowMem.load(std::memory_order_relaxed);
+            bool compact = gIsQlaunch || w->lowMem.load(std::memory_order_relaxed);
             SDL_Surface* s = w->resolve(id, force, compact, outOom);
             SDL_LockMutex(w->mtx);
             const u64 targetNow = w->cancelTarget.load(std::memory_order_relaxed);
@@ -2125,7 +2128,13 @@ struct Wallpapers {
         if (!fileExists(src)) return;
         bool oom = false;
         SDL_Surface* img = loadCached(src, std::string(CACHE_DIR "/") + hex + "_bg.raw",
-                                      lowMem.load(std::memory_order_relaxed), oom);
+                                      gIsQlaunch || lowMem.load(std::memory_order_relaxed), oom);
+        if (!img) {  // falta de memoria: esvazia os outros fundos e tenta mais uma vez
+            trim(cur, prev, id, 1u);
+            for (auto* x : spare) SDL_DestroyTexture(x);
+            spare.clear();
+            img = loadCached(src, std::string(CACHE_DIR "/") + hex + "_bg.raw", true, oom);
+        }
         SDL_Texture* t = img ? upload(img) : nullptr;
         if (img && !t) {  // sem memoria: libera os outros fundos e tenta de novo
             trim(cur, prev, id, 1u);
@@ -2137,9 +2146,10 @@ struct Wallpapers {
             textures[id] = t;
             dims[t] = {img->w, img->h};
             order.push_back(id);
-            trim(cur, prev, id, lowMem.load(std::memory_order_relaxed) ? 2u : (gIsQlaunch ? 3u : 8u));
+            trim(cur, prev, id, lowMem.load(std::memory_order_relaxed) ? 2u : 8u);
         } else {
-            failedUntil[id] = SDL_GetTicks() + 8000u;
+            failedUntil[id] = SDL_GetTicks() + 1500u;
+            bootLog(format("FUNDO FALHOU %s arquivo=%s memoria=%d erro=%s", hex.c_str(), src.c_str(), oom ? 1 : 0, IMG_GetError()).c_str());
         }
         if (img) SDL_FreeSurface(img);
     }
@@ -2181,20 +2191,28 @@ struct Wallpapers {
     }
 
     SDL_Texture* upload(SDL_Surface* s) {
-        if (s->format->format != SDL_PIXELFORMAT_RGBA32) return textureFromSurface(s);
+        const Uint32 want = s->format->format;
+        if (gIsQlaunch && want == SDL_PIXELFORMAT_RGBA32) {
+            if (SDL_Surface* small = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_RGB565, 0)) {
+                SDL_Texture* r = upload(small);
+                SDL_FreeSurface(small);
+                return r;
+            }
+        }
+        if (want != SDL_PIXELFORMAT_RGBA32 && want != SDL_PIXELFORMAT_RGB565) return textureFromSurface(s);
         SDL_Texture* t = nullptr;
         for (size_t i = 0; i < spare.size(); i++) {
             Uint32 fmt = 0;
             int w = 0, h = 0;
             if (SDL_QueryTexture(spare[i], &fmt, nullptr, &w, &h) == 0 &&
-                fmt == SDL_PIXELFORMAT_RGBA32 && w == s->w && h == s->h) {
+                fmt == want && w == s->w && h == s->h) {
                 t = spare[i];
                 spare.erase(spare.begin() + i);
                 break;
             }
         }
         if (!t) {
-            t = SDL_CreateTexture(gRen, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, s->w, s->h);
+            t = SDL_CreateTexture(gRen, want, SDL_TEXTUREACCESS_STATIC, s->w, s->h);
             if (!t) return nullptr;
         }
         SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
@@ -2281,7 +2299,7 @@ struct Wallpapers {
         textures[r.id] = t;
         dims[t] = {sw, sh};
         order.push_back(r.id);
-        const size_t maxKeep = lowMem.load(std::memory_order_relaxed) ? 2u : (gIsQlaunch ? 3u : 8u);
+        const size_t maxKeep = lowMem.load(std::memory_order_relaxed) ? 2u : 8u;
         trim(cur, prev, curId, maxKeep);
     }
 
@@ -5711,6 +5729,16 @@ static void update(float dt) {
     SDL_Texture* want = nullptr;
     if (g) {
         if (app.screen == SCR_HOME && gTheme != 1) gWalls.loadNow(g->id, app.bgCur, app.bgPrev);
+        if (app.screen == SCR_HOME && gTheme != 1 && !gLowMemoryMode && !scrolling && app.selTime > 0.35f) {
+            for (int d : {1, -1, 2}) {
+                const int j = app.game + d;
+                if (j < 0 || j >= (int)gView.size()) continue;
+                const u64 nid = gItems[gView[j]].id;
+                if (gWalls.textures.count(nid)) continue;
+                gWalls.loadNow(nid, app.bgCur, app.bgPrev);
+                if (gWalls.textures.count(nid)) break;  // um por quadro
+            }
+        }
         // solicita o wallpaper apos a selecao assentar para manter 60 FPS constantes na rolagem
         if (app.screen == SCR_HOME && gTheme != 1 && !scrolling &&
             (app.selTime > 0.12f || (!gWalls.get(g->id) && !gWalls.isPending(g->id) && app.selTime > 0.08f)))
