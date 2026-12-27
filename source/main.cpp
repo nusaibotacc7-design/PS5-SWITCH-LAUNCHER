@@ -5744,6 +5744,22 @@ static void update(float dt) {
             (app.selTime > 0.12f || (!gWalls.get(g->id) && !gWalls.isPending(g->id) && app.selTime > 0.08f)))
             gWalls.request(g->id);
         want = gWalls.get(g->id);
+        // diagnostico: registra o estado do fundo do jogo parado (so quando muda)
+        if (app.screen == SCR_HOME && app.selTime > 1.5f) {
+            static u64 lastId = 0;
+            static int lastState = -1;
+            const int state = want ? 1 : gWalls.isFailed(g->id) ? 2 : 0;
+            if (lastId != g->id || lastState != state) {
+                lastId = g->id;
+                lastState = state;
+                const std::string hex = titleHex(g->id);
+                const std::string local = findMediaFile(std::string(MEDIA_DIR "/") + hex, "bg");
+                const bool cached = fileExists(std::string(CACHE_DIR "/") + hex + "_bg.jpg");
+                bootLog(format("FUNDO %s [%s] estado=%s escolhido=%s baixado=%d", hex.c_str(), g->name.c_str(),
+                               state == 1 ? "OK" : state == 2 ? "FALHOU" : "SEM_IMAGEM",
+                               local.empty() ? "nao" : local.c_str(), cached ? 1 : 0).c_str());
+            }
+        }
         if (!want && gWalls.isFailed(g->id)) want = g->blur;  // arte do jogo so quando nao existe fundo
     }
     if (want != app.bgCur) {
