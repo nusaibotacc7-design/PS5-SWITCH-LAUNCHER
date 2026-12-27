@@ -2192,13 +2192,6 @@ struct Wallpapers {
 
     SDL_Texture* upload(SDL_Surface* s) {
         const Uint32 want = s->format->format;
-        if (gIsQlaunch && want == SDL_PIXELFORMAT_RGBA32) {
-            if (SDL_Surface* small = SDL_ConvertSurfaceFormat(s, SDL_PIXELFORMAT_RGB565, 0)) {
-                SDL_Texture* r = upload(small);
-                SDL_FreeSurface(small);
-                return r;
-            }
-        }
         if (want != SDL_PIXELFORMAT_RGBA32 && want != SDL_PIXELFORMAT_RGB565) return textureFromSurface(s);
         SDL_Texture* t = nullptr;
         for (size_t i = 0; i < spare.size(); i++) {
@@ -2299,7 +2292,7 @@ struct Wallpapers {
         textures[r.id] = t;
         dims[t] = {sw, sh};
         order.push_back(r.id);
-        const size_t maxKeep = lowMem.load(std::memory_order_relaxed) ? 2u : 8u;
+        const size_t maxKeep = lowMem.load(std::memory_order_relaxed) || gIsQlaunch ? 2u : 8u;
         trim(cur, prev, curId, maxKeep);
     }
 
@@ -4526,7 +4519,7 @@ static void pollJob() {
         std::string ext = gJob.ext.empty() ? ".png" : gJob.ext;
         std::string final = dir + "/" + stem + ext;
         // apaga o cache decodificado antigo para a nova imagem aparecer
-        remove((std::string(CACHE_DIR "/") + titleHex(it.id) + (gJob.logo ? "_logo.raw" : gJob.hero ? "_bg.raw" : "_cover.raw")).c_str());
+        remove((std::string(CACHE_DIR "/") + titleHex(it.id) + (gJob.logo ? "_logo.raw" : gJob.hero ? "_hd.raw" : "_cover.raw")).c_str());
         // Guarda a imagem antiga ate a nova estar salva, para ela nao sumir em caso de falha.
         const std::string old = findMediaFile(dir, stem);
         const std::string bak = dir + "/" + stem + ".bak";
@@ -5567,6 +5560,57 @@ static void handleInput(u64 k) {
 // ============================================================================
 //  Atualizacao
 // ============================================================================
+// Duas texturas criadas uma unica vez e nunca destruidas: so os pixels mudam.
+// Assim a memoria de video nao e alocada/liberada a cada jogo.
+static SDL_Texture* fixedBg(u64 id, const std::string& src, bool mayLoad) {
+    static SDL_Texture* slot[2] = {nullptr, nullptr};
+    static std::string key[2];
+    static std::string badKey;
+    static u32 badUntil = 0;
+    struct stat st{};
+    if (stat(src.c_str(), &st) != 0) return nullptr;
+    const std::string k = format("%s|%lld|%lld", src.c_str(), (long long)st.st_size, (long long)st.st_mtime);
+    for (int i = 0; i < 2; i++)
+        if (slot[i] && key[i] == k) {
+            gWalls.dims[slot[i]] = {960, 540};
+            return slot[i];
+        }
+    if (!mayLoad || (badKey == k && SDL_GetTicks() < badUntil)) return nullptr;
+    const int n = (slot[0] && app.bgCur == slot[0]) ? 1 : 0;  // nunca a que esta na tela
+    bool oom = false, ok = false;
+    SDL_Surface* img = Wallpapers::loadCached(src, std::string(CACHE_DIR "/") + titleHex(id) + "_hd.raw", true, oom);
+    SDL_Surface* rgbaImg = img ? SDL_ConvertSurfaceFormat(img, SDL_PIXELFORMAT_RGBA32, 0) : nullptr;
+    SDL_Surface* full = rgbaImg ? SDL_CreateRGBSurfaceWithFormat(0, 960, 540, 32, SDL_PIXELFORMAT_RGBA32) : nullptr;
+    if (full) {
+        SDL_Rect cut{0, 0, rgbaImg->w, rgbaImg->h};  // recorte 16:9 sem distorcer
+        if (cut.w * 9 > cut.h * 16) cut.w = cut.h * 16 / 9;
+        else cut.h = cut.w * 9 / 16;
+        cut.x = (rgbaImg->w - cut.w) / 2;
+        cut.y = (rgbaImg->h - cut.h) / 2;
+        SDL_SetSurfaceBlendMode(rgbaImg, SDL_BLENDMODE_NONE);
+        SDL_BlitScaled(rgbaImg, &cut, full, nullptr);
+        if (!slot[n]) {
+            slot[n] = SDL_CreateTexture(gRen, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, 960, 540);
+            if (slot[n]) SDL_SetTextureBlendMode(slot[n], SDL_BLENDMODE_BLEND);
+        }
+        ok = slot[n] && SDL_UpdateTexture(slot[n], nullptr, full->pixels, full->pitch) == 0;
+    }
+    if (full) SDL_FreeSurface(full);
+    if (rgbaImg) SDL_FreeSurface(rgbaImg);
+    if (img) SDL_FreeSurface(img);
+    if (!ok) {
+        key[n].clear();
+        badKey = k;
+        badUntil = SDL_GetTicks() + 1500u;
+        bootLog(format("FUNDO FALHOU arquivo=%s memoria=%d erro=%s", src.c_str(), oom ? 1 : 0, SDL_GetError()).c_str());
+        return nullptr;
+    }
+    key[n] = k;
+    if (app.bgPrev == slot[n]) app.bgPrev = nullptr;
+    gWalls.dims[slot[n]] = {960, 540};
+    return slot[n];
+}
+
 static void update(float dt) {
     gTime += dt;
     updateParticles(dt);
@@ -5728,39 +5772,18 @@ static void update(float dt) {
         gWalls.poll(app.bgCur, app.bgPrev, g ? g->id : 0);
     SDL_Texture* want = nullptr;
     if (g) {
-        if (app.screen == SCR_HOME && gTheme != 1) gWalls.loadNow(g->id, app.bgCur, app.bgPrev);
-        if (app.screen == SCR_HOME && gTheme != 1 && !gLowMemoryMode && !scrolling && app.selTime > 0.35f) {
-            for (int d : {1, -1, 2}) {
-                const int j = app.game + d;
-                if (j < 0 || j >= (int)gView.size()) continue;
-                const u64 nid = gItems[gView[j]].id;
-                if (gWalls.textures.count(nid)) continue;
-                gWalls.loadNow(nid, app.bgCur, app.bgPrev);
-                if (gWalls.textures.count(nid)) break;  // um por quadro
-            }
+        const std::string hex = titleHex(g->id);
+        std::string src = findMediaFile(std::string(MEDIA_DIR "/") + hex, "bg");
+        if (src.empty()) src = std::string(CACHE_DIR "/") + hex + "_bg.jpg";
+        if (gTheme != 1 && fileExists(src)) {
+            // fundo que esta no SD: vai para uma das duas texturas fixas
+            want = fixedBg(g->id, src, !scrolling && app.selTime > 0.06f);
+        } else {
+            if (app.screen == SCR_HOME && gTheme != 1 && !scrolling && app.selTime > 0.12f)
+                gWalls.request(g->id);  // so para baixar; depois o arquivo e lido do SD
+            want = gWalls.get(g->id);
+            if (!want && gWalls.isFailed(g->id)) want = g->blur;
         }
-        // solicita o wallpaper apos a selecao assentar para manter 60 FPS constantes na rolagem
-        if (app.screen == SCR_HOME && gTheme != 1 && !scrolling &&
-            (app.selTime > 0.12f || (!gWalls.get(g->id) && !gWalls.isPending(g->id) && app.selTime > 0.08f)))
-            gWalls.request(g->id);
-        want = gWalls.get(g->id);
-        // diagnostico: registra o estado do fundo do jogo parado (so quando muda)
-        if (app.screen == SCR_HOME && app.selTime > 1.5f) {
-            static u64 lastId = 0;
-            static int lastState = -1;
-            const int state = want ? 1 : gWalls.isFailed(g->id) ? 2 : 0;
-            if (lastId != g->id || lastState != state) {
-                lastId = g->id;
-                lastState = state;
-                const std::string hex = titleHex(g->id);
-                const std::string local = findMediaFile(std::string(MEDIA_DIR "/") + hex, "bg");
-                const bool cached = fileExists(std::string(CACHE_DIR "/") + hex + "_bg.jpg");
-                bootLog(format("FUNDO %s [%s] estado=%s escolhido=%s baixado=%d", hex.c_str(), g->name.c_str(),
-                               state == 1 ? "OK" : state == 2 ? "FALHOU" : "SEM_IMAGEM",
-                               local.empty() ? "nao" : local.c_str(), cached ? 1 : 0).c_str());
-            }
-        }
-        if (!want && gWalls.isFailed(g->id)) want = g->blur;  // arte do jogo so quando nao existe fundo
     }
     if (want != app.bgCur) {
         app.bgPrev = app.bgCur;
