@@ -65,7 +65,7 @@ static const SDL_Color DARK  = {14, 16, 24, 255};
 static SDL_Window*   gWindow = nullptr;
 static SDL_Renderer* gRen = nullptr;
 static float         gTime = 0.0f;
-static int           gTheme = 0;  // 0 = PS5, 1 = PS4, 2 = Moderno
+static constexpr int gTheme = 0; // tema unico
 static int           gColor = 0;  // fundo PS4: azul, vermelho, roxo
 static bool          gWebpOk = false;
 static bool          gPsmOk = false;
@@ -786,7 +786,7 @@ struct Audio {
     }
 
     static const char* themeDir() {
-        return gTheme == 1 ? "ps4/" : gTheme == 2 ? "modern/" : "ps5/";
+        return "modern/";
     }
 
     // Pad ambiente distinto e fiel para cada tema em loop perfeito
@@ -797,7 +797,7 @@ struct Audio {
         float lp[2] = {0.0f, 0.0f};
         float lpAlpha = clampf(2.0f * PI_F * 680.0f / rate, 0.01f, 0.5f);
 
-        if (gTheme == 1) {
+        if (false) {
             // Tema 1 (PS4): pad ambiental profundo, calmo, ondas graves suaves (Cmaj7 grave)
             const int frames = (int)(len * rate);
             const size_t samples = (size_t)frames * (size_t)channels;
@@ -824,7 +824,7 @@ struct Audio {
                     ambientPcm[(size_t)i * channels + c] = (Sint16)(clampf(lp[ch] * 2.2f, -1, 1) * 32000);
                 }
             }
-        } else if (gTheme == 2) {
+        } else if (true) {
             // Tema 2 (Moderno): atmosfera minimalista futurista limpa com pulso grave suave e notas espaciais
             const int frames = (int)(len * rate);
             const size_t samples = (size_t)frames * (size_t)channels;
@@ -968,15 +968,15 @@ struct Audio {
         const char* dir = themeDir();
         for (int i = 0; i < SFX_COUNT; i++) {
             std::string p = findSfx((std::string(dir) + names[i]).c_str());
-            if (p.empty() && gTheme != 1) p = findSfx(names[i]);
+            if (p.empty() && true) p = findSfx(names[i]);
             if (!p.empty()) chunk[i] = Mix_LoadWAV(p.c_str());
         }
-        if (s16 && gTheme == 1) {
+        if (s16 && false) {
             if (!chunk[SFX_MOVE]) synth(pcm[SFX_MOVE], 0.08f, {{988, 0, 0.07f, 0.18f, 55}});
             if (!chunk[SFX_SELECT]) synth(pcm[SFX_SELECT], 0.35f, {{660, 0, 0.14f, 0.2f, 18}, {990, 0.08f, 0.24f, 0.18f, 14}});
             if (!chunk[SFX_BACK]) synth(pcm[SFX_BACK], 0.22f, {{494, 0, 0.1f, 0.2f, 24}, {330, 0.06f, 0.14f, 0.2f, 20}});
             if (!chunk[SFX_TAB]) synth(pcm[SFX_TAB], 0.2f, {{740, 0, 0.1f, 0.16f, 28}, {1110, 0.04f, 0.12f, 0.12f, 28}});
-        } else if (s16 && gTheme == 2) {
+        } else if (s16 && true) {
             // Timbre Moderno: limpo, percussivo suave e minimalista
             if (!chunk[SFX_MOVE])
                 synth(pcm[SFX_MOVE], 0.06f,
@@ -1039,7 +1039,7 @@ struct Audio {
         }
         bootLog("Music assets");
         std::string bgm = findSfx((std::string(themeDir()) + "bgm.ogg").c_str());
-        if (bgm.empty() && gTheme != 0) bgm = findSfx("bgm.ogg");
+        if (bgm.empty() && true) bgm = findSfx("bgm.ogg");
         if (!bgm.empty()) music = Mix_LoadMUS(bgm.c_str());
         if (!music && s16) {
             synthAmbient();
@@ -1800,7 +1800,7 @@ static void loadConfig() {
         gColor = c >= 0 && c < 3 ? c : 0;
         gAudio.sfxOn = a;
         gAudio.musicOn = b;
-        gTheme = (t >= 0 && t <= 2) ? t : 0;
+        (void)t;
         if (got >= 5) gAudio.volumePct = std::max(0, std::min(100, v));
         if (got >= 6) gAudio.musicVolPct = std::max(0, std::min(100, mv));
     }
@@ -3772,7 +3772,6 @@ static void openSysSettings(int sel = 0) {
 static void openLauncherSettings(int sel = 0) {
     const char* tNames[3] = {"Nintendo Switch", "PS4", "Moderno"};
     std::vector<MenuItem> items = {
-        {std::string("Tema do launcher: ") + tNames[gTheme % 3], ACT_THEME},
         {sgdbKey().empty() ? "Chave do SteamGridDB: não definida" : "Chave do SteamGridDB: definida", ACT_KEY},
         {"Mostrar itens ocultos", ACT_UNHIDE_ALL},
         {"Limpar cache de wallpapers", ACT_CLEAR_CACHE},
@@ -4844,18 +4843,6 @@ static void runAction(Action a, int arg) {
             saveConfig();
             openLauncherSettings(sel);
             break;
-        case ACT_THEME:
-            gTheme = (gTheme + 1) % 3;
-            saveConfig();
-            gAudio.loadSfx();
-            gAudio.loadBgm();
-            app.grid = false;
-            app.topSel = 0;
-            app.focus = FOCUS_GAMES;
-            setTab(gRecent.empty() && gTheme != 1 ? 0 : -1);
-            app.fade = 1.0f;
-            app.enter = 0;
-            break;
         case ACT_NET: openNetSettings(); break;
         case ACT_AIRPLANE: {
             bool wl = true;
@@ -5166,6 +5153,7 @@ static void runAction(Action a, int arg) {
     }
 }
 
+static const int DOCK_N = 8;
 static void handleInput(u64 k) {
     bool left = k & HidNpadButton_AnyLeft, right = k & HidNpadButton_AnyRight;
     bool up = k & HidNpadButton_AnyUp, dn = k & HidNpadButton_AnyDown;
@@ -5476,7 +5464,7 @@ static void handleInput(u64 k) {
         return;
     }
     if (gIsQlaunch && gHasRunningApp && current() && current()->id == gRunningAppId) {
-        if (a && (app.focus == FOCUS_GAMES || (app.focus == FOCUS_BUTTONS && app.buttonSel == 0))) {
+        if (a && (app.focus == FOCUS_GAMES)) {
             gAudio.play(SFX_SELECT);
             runAction(ACT_APP_RESUME, 0);
             return;
@@ -5521,18 +5509,25 @@ static void handleInput(u64 k) {
         case FOCUS_GAMES:
             if (left) selectGame(app.game - 1);
             if (right) selectGame(app.game + 1);
-            if (up) { app.focus = FOCUS_TOP; gAudio.play(SFX_MOVE); }
-            if (dn && current() && current()->kind != K_LIBRARY && gTheme != 1) { app.focus = FOCUS_BUTTONS; app.buttonSel = 0; gAudio.play(SFX_MOVE); }
+            if (dn) { app.focus = FOCUS_BUTTONS; app.buttonSel = 0; gAudio.play(SFX_MOVE); }
             if (a) launchGame();
             break;
         case FOCUS_BUTTONS:
             if (left && app.buttonSel > 0) { app.buttonSel--; gAudio.play(SFX_MOVE); }
-            if (right && app.buttonSel < 1) { app.buttonSel++; gAudio.play(SFX_MOVE); }
+            if (right && app.buttonSel < DOCK_N - 1) { app.buttonSel++; gAudio.play(SFX_MOVE); }
             if (up) { app.focus = FOCUS_GAMES; gAudio.play(SFX_MOVE); }
-            if (dn) { app.focus = FOCUS_CARDS; app.cardSel = 0; gAudio.play(SFX_MOVE); }
             if (a) {
-                if (app.buttonSel == 0) launchGame();
-                else { gAudio.play(SFX_SELECT); openOptions(); }
+                gAudio.play(SFX_SELECT);
+                switch (app.buttonSel) {
+                    case 0: openNotices(); break;
+                    case 1: searchGame(); break;
+                    case 2: openAlbum(); if (app.albumPos == 0) showAlbum(0); break;
+                    case 3: goProfiles(); break;
+                    case 4: openControlCenter(); break;
+                    case 5: runAction(ACT_CONTROLLERS, 0); break;
+                    case 6: openSettings(); break;
+                    default: openPowerMenu(); break;
+                }
             }
             break;
         case FOCUS_CARDS:
@@ -6344,76 +6339,7 @@ static void renderGrid() {
     drawHints({{GLYPH_A, "Abrir"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Voltar"}});
 }
 
-static void renderTopPS4() {
-    const char* names[7] = {"Buscar", "Álbum", "Controles", "Rede", "Usuário", "Configurações", "Energia"};
-    gradientQuad(0, 0, SCREEN_W, 92, rgba(0, 0, 0, 70), rgba(0, 0, 0, 70), rgba(0, 0, 0, 30), rgba(0, 0, 0, 30));
-    for (int i = 0; i < 7; i++) {
-        float x = 340 + i * 100.0f, y = 38;
-        bool f = app.focus == FOCUS_TOP && app.topSel == i;
-        if (f) {
-            fillRounded({x - 34, y - 30, 68, 60}, 3, rgba(255, 255, 255, 50));
-            drawText(names[i], x, 70, 17, WHITE, 1);
-        }
-        if (i == 0) iconSearch(x, y, WHITE);
-        else if (i == 1) {
-            strokeRounded({x - 14, y - 11, 28, 22}, 3, 2.5f, WHITE);
-            line(x - 9, y + 6, x, y - 3, 2.5f, WHITE);
-            line(x, y - 3, x + 9, y + 6, 2.5f, WHITE);
-        } else if (i == 2) iconPad(x, y, WHITE);
-        else if (i == 3) {
-            for (int k = 0; k < 4; k++) fillRounded({x - 14 + k * 8.0f, y + 8 - k * 6.0f, 5, 4 + k * 6.0f}, 1, WHITE);
-        } else if (i == 4) drawAvatar(gProfiles[app.activeProfile], x, y, 18);
-        else if (i == 5) iconGear(x, y, WHITE);
-        else iconPower(x, y, WHITE);
-    }
-    static std::string rawPname, ellPname;
-    if (rawPname != gProfiles[app.activeProfile].name) {
-        rawPname = gProfiles[app.activeProfile].name;
-        ellPname = ellipsize(rawPname, 18, false, 220);
-    }
-    drawText(ellPname, 48, 28, 18, WHITE);
-    drawText(clockText(), SCREEN_W - 48, 28, 22, WHITE, 2);
-    if (gPsmOk) {
-        drawText(format("%u%%", cachedBatteryPct()), SCREEN_W - 126, 30, 19, WHITE, 2);
-    }
-}
 
-static void renderClassic() {
-    const float anchor = 150, small = 150, big = 236, gap = 6, top = 136;
-    int n = (int)gView.size();
-    float slide = 220 * (1 - app.enter);
-    if (app.tab >= 0) drawText(TAB_NAMES[app.tab + 1], anchor, 102, 22, WHITE);
-    for (int i = 0; i < n; i++) {
-        float d = i - app.gameAnim;
-        float w = lerpf(small, big, clampf(1 - std::fabs(d), 0, 1));
-        float x = anchor + slide + d * (small + gap) + clampf(d, 0, 1) * (big - small);
-        if (x + w < 0 || x > SCREEN_W) continue;
-        const Item& it = gItems[gView[i]];
-        drawCard(it, {x, top, w, w}, 3, app.enter);
-        if (gIsQlaunch && gHasRunningApp && it.id == gRunningAppId)
-            drawRunningBadge(x + w * 0.5f, top + w + (i == app.game ? 48.0f : 6.0f), app.enter, i != app.game);
-        if (i != app.game) continue;
-        fillRounded({x, top + w, w, 44}, 2, rgba(0, 0, 0, 110));
-        drawText((gIsQlaunch && gHasRunningApp && it.id == gRunningAppId) ? "Retomar" : (current()->kind == K_GAME ? "Iniciar" : "Abrir"), x + w / 2, top + w + 9, 21, WHITE, 1);
-        if (app.focus == FOCUS_GAMES) glowBorder({x, top, w, w + 44}, 3, 1.0f);
-    }
-    const Item& g = *current();
-    float in = clampf(app.selTime * 3.5f, 0.0f, 1.0f);
-    drawText(ellipsize(g.name, 30, false, 800), anchor + big + 20, top + big + 6, 30, withAlpha(WHITE, in));
-    float py = 446 + 30 * (1 - in);
-    drawText("Novidades", anchor, py, 22, WHITE);
-    fillRounded({anchor, py + 36, 900, 176}, 3, rgba(255, 255, 255, (int)(34 * in)));
-    drawCard(g, {anchor + 14, py + 50, 148, 148}, 3, in);
-    float tx = anchor + 186;
-    drawText(ellipsize(g.name, 22, true, 690), tx, py + 56, 22, withAlpha(WHITE, in), 0, true);
-    std::string info = g.kind >= K_FOLDER ? "Coleção" : g.publisher + (g.version.empty() ? "" : "  •  v" + g.version);
-    drawText(ellipsize(info, 19, false, 690), tx, py + 100, 19, withAlpha(WHITE, in * 0.85f));
-    if (app.selTime > 0.25f) {
-        std::string pt = playTime(g);
-        if (!pt.empty()) drawText(pt, tx, py + 138, 19, withAlpha(WHITE, in * 0.85f));
-    }
-    drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Grade"}});
-}
 
 // Tempo total acumulado de todos os jogos instalados (em cache)
 static std::string totalPlayTimeStr() {
@@ -6491,170 +6417,79 @@ static std::vector<std::string> wrapTextLines(const std::string& text, int size,
     return lines;
 }
 
-static void renderModernTop() {
-    // Topo esquerdo: avatar circular + nome + badge NSW + horas totais
-    drawAvatar(gProfiles[app.activeProfile], 72, 46, 21);
-    static std::string rawModName, ellModName;
-    static float modNameW = 0;
-    if (rawModName != gProfiles[app.activeProfile].name) {
-        rawModName = gProfiles[app.activeProfile].name;
-        ellModName = ellipsize(rawModName, 19, true, 185);
-        modNameW = (float)textWidth(ellModName, 19, true);
+
+
+static void renderMain() {
+    gradientQuad(0, 0, SCREEN_W, SCREEN_H, rgba(9,24,48,110), rgba(9,24,48,110), rgba(52,66,90,235), rgba(52,66,90,235));
+    float a = easeOutCubic(app.unlockAnim);
+    const Profile* p = (app.activeProfile >= 0 && app.activeProfile < (int)gProfiles.size()) ? &gProfiles[app.activeProfile] : nullptr;
+    if (p) drawAvatar(*p, 48, 47, 23, a);
+    drawText(clockText(), 1166, 28, 20, withAlpha(WHITE, a), 2, true);
+    if (gPsmOk) drawText(format("%u%%", cachedBatteryPct()), 1240, 30, 17, withAlpha(WHITE, a), 2);
+    for (int i = -1; i < 3; i++) {
+        SDL_FRect r = {340.0f + (i + 1) * 152.0f, 55, 144, 38};
+        if (app.tab == i) strokeRounded({r.x - 2, r.y - 2, r.w + 4, r.h + 4}, 17, 2, rgba(225,225,230,255));
+        fillRounded(r, 15, rgba(140,140,145,230));
+        drawText(TAB_NAMES[i + 1], r.x + r.w / 2, r.y + 8, 17, WHITE, 1);
     }
-    drawText(ellModName, 106, 24, 19, WHITE, 0, true, false);
-    const float nsW = 46.0f;
-    fillRounded({114 + modNameW, 27, nsW, 18}, 4, rgba(242, 246, 250, 238));
-    drawText("NSW", 114 + modNameW + nsW / 2, 27, 13, rgba(16, 24, 30, 255), 1, true, false);
-    drawText(totalPlayTimeStr(), 106, 48, 15, rgba(215, 226, 232, 225), 0, false, false);
-
-    // Centro superior: 5 icones circulares translucidos (42x42px)
-    const char* labels[5] = {"Biblioteca", "Homebrews", "Álbum", "Buscar", "Configurações"};
-    const float gap = 60.0f;
-    const float startX = SCREEN_W * 0.5f - gap * 2.0f;
-    const float cy = 46.0f;
-    for (int i = 0; i < 5; i++) {
-        float cx = startX + i * gap;
-        bool f = (app.focus == FOCUS_TOP && app.topSel == i);
-        fillCircle(cx, cy, 21.0f, f ? rgba(255, 255, 255, 240) : rgba(20, 26, 34, 148));
-        strokeCircle(cx, cy, 21.0f, f ? 2.2f : 1.0f, f ? rgba(16, 230, 175, 255) : rgba(255, 255, 255, 58));
-        SDL_Color ic = f ? rgba(14, 22, 28, 255) : WHITE;
-        if (i == 0) iconLibraryGrid(cx, cy, ic);
-        else if (i == 1) iconHomebrew(cx, cy, ic);
-        else if (i == 2) iconAlbumPic(cx, cy, ic);
-        else if (i == 3) iconSearch(cx, cy, ic);
-        else iconGear(cx, cy, ic);
-        if (f) drawText(labels[i], cx, cy + 28.0f, 14, rgba(232, 246, 240, 245), 1, true, false);
-    }
-
-    // Topo direito
-    iconWifi(1062, 46, rgba(232, 240, 246, 235));
-    if (gPsmOk) drawText(format("%u%%", cachedBatteryPct()), 1140, 35, 19, WHITE, 2, false, false);
-    drawText(clockText(), SCREEN_W - 44, 32, 23, WHITE, 2, true, false);
-}
-
-static void renderModern() {
-    float pulse = 0.5f + 0.5f * std::sin(gTime * 3.4f);
-    SDL_Color accent = rgba((int)lerpf(18, 0, pulse), (int)lerpf(210, 238, pulse), (int)lerpf(128, 198, pulse), 255);
-
-    // Fileira principal de jogos (card selecionado 176x176 a esquerda + cards 116x116 a direita)
-    const float selX = 56.0f, selY = 376.0f, selSz = 176.0f;
-    const float smSz = 116.0f, smY = selY + selSz - smSz, gap = 14.0f;
     int n = (int)gView.size();
-    bool gamesFocus = (app.focus == FOCUS_GAMES);
-
-    // Desenha os proximos cards a direita
-    float rx = selX + selSz + 18.0f;
-    for (int offset = 1; app.game + offset < n && rx < SCREEN_W - 20.0f; offset++) {
-        SDL_FRect r = {rx, smY, smSz, smSz};
-        fillRounded({r.x - 1, r.y - 1, r.w + 2, r.h + 2}, 10.0f, rgba(255, 255, 255, 28));
-        drawCard(gItems[gView[app.game + offset]], r, 9.0f, app.enter);
-        rx += smSz + gap;
-    }
-
-    // Card selecionado grande (176x176, cantos 10px) com borda luminosa pulsante verde-esmeralda/ciano
-    if (n > 0) {
-        const Item& g = *current();
-        SDL_FRect sr = {selX, selY, selSz, selSz};
-        if (gamesFocus) {
-            glow(sr.x + sr.w * 0.5f, sr.y + sr.h * 0.5f, sr.w * 1.45f, sr.h * 1.45f, withAlpha(accent, 0.24f + 0.14f * pulse));
-            strokeRounded({sr.x - 4, sr.y - 4, sr.w + 8, sr.h + 8}, 13.0f, 3.2f, accent);
-        } else {
-            strokeRounded({sr.x - 2, sr.y - 2, sr.w + 4, sr.h + 4}, 12.0f, 1.5f, rgba(255, 255, 255, 110));
+    float first = std::max(0.0f, app.gameAnim - 1.0f);
+    for (int i = 0; i < n; i++) {
+        float x = 270 + (i - first) * 196;
+        if (x < -180 || x > SCREEN_W) continue;
+        const Item& g = gItems[gView[i]];
+        bool sel = i == app.game;
+        SDL_FRect r = sel ? SDL_FRect{x - 1, 257, 182, 256} : SDL_FRect{x + 8, 280, 164, 232};
+        if (sel && app.focus == FOCUS_GAMES) {
+            glowBorder(r, 16, a);
+            strokeRounded({r.x - 3, r.y - 3, r.w + 6, r.h + 6}, 18, 3, rgba(30,210,220,255));
         }
-        drawCard(g, sr, 10.0f, 1.0f);
-        // Barra inferior com nome completo do jogo dentro do card selecionado (cacheado)
-        static u64 cachedModId = 0;
-        static std::vector<std::string> nmLines;
-        if (cachedModId != g.id) {
-            cachedModId = g.id;
-            nmLines = wrapTextLines(g.name, 16, true, (int)selSz - 18);
-            if (nmLines.size() > 2) {
-                nmLines.resize(2);
-                nmLines[1] = ellipsize(nmLines[1], 16, true, (int)selSz - 22);
-            }
-        }
-        float barH = nmLines.size() > 1 ? 48.0f : 34.0f;
-        fillRounded({sr.x, sr.y + sr.h - barH, sr.w, barH}, 8.0f, rgba(10, 14, 18, 224));
-        float ty = sr.y + sr.h - barH + 8.0f;
-        for (const auto& ln : nmLines) {
-            drawText(ln, sr.x + 10.0f, ty, 16, WHITE, 0, true, false);
-            ty += 19.0f;
-        }
+        if (g.icon && g.iconW > 0 && g.iconH > 0)
+            fillRounded(r, 15, rgba(255,255,255,(int)(255 * a)), g.icon, coverUVDims(g.iconW, g.iconH, r.w, r.h));
+        else if (g.icon)
+            fillRounded(r, 15, rgba(255,255,255,(int)(255 * a)), g.icon, coverUV(g.icon, r.w, r.h));
+        else
+            drawCard(g, r, 15, a);
+        if (sel) drawText(ellipsize(g.name, 21, false, 520), r.x + r.w / 2, 216, 21, rgba(30,210,220,255), 1);
+        if (gIsQlaunch && gHasRunningApp && g.id == gRunningAppId) drawRunningBadge(x + 90, 522, a, true);
     }
-
-    // 4 blocos de atalho na base (280x110px, 100% Nintendo Switch)
-    const char* tileTitles[4] = {
-        "Biblioteca de Jogos",
-        "Personalizar Tema",
-        "Atalhos & Homebrews",
-        "Controles"
-    };
-    const char* tileSubs[4] = {
-        "Todos os títulos instalados",
-        "Aparência e papel de parede",
-        "Aplicativos e utilitários",
-        "Joy-Cons e vibração"
-    };
-    const SDL_Color tileCols[4] = {
-        rgba(18, 52, 68, 208),
-        rgba(20, 62, 56, 208),
-        rgba(26, 42, 68, 208),
-        rgba(18, 26, 36, 222)
-    };
-    const float tw = 280.0f, th = 110.0f, tGap = 16.0f;
-    const float totalW = 4.0f * tw + 3.0f * tGap;
-    const float tx0 = (SCREEN_W - totalW) * 0.5f;
-    const float ty0 = 580.0f;
-    for (int i = 0; i < 4; i++) {
-        bool f = (app.focus == FOCUS_CARDS && app.cardSel == i);
-        SDL_FRect tr = {tx0 + i * (tw + tGap), ty0 - (f ? 3.0f : 0.0f), tw, th};
-        if (f) strokeRounded({tr.x - 3, tr.y - 3, tr.w + 6, tr.h + 6}, 13.0f, 3.0f, accent);
-        fillRounded(tr, 10.0f, tileCols[i]);
-        strokeRounded(tr, 10.0f, 1.0f, rgba(255, 255, 255, f ? 110 : 42));
-        // icone sutil no canto superior direito do bloco
-        float ix = tr.x + tr.w - 30.0f, iy = tr.y + 30.0f;
-        SDL_Color ic = rgba(235, 248, 245, f ? 255 : 210);
-        if (i == 0) iconLibraryGrid(ix, iy, ic);
-        else if (i == 1) iconCube(ix, iy, ic);
-        else if (i == 2) iconHomebrew(ix, iy, ic);
-        else iconSmallPad(ix, iy, ic);
-        drawText(tileTitles[i], tr.x + 16.0f, tr.y + 52.0f, 19, WHITE, 0, true, false);
-        drawText(tileSubs[i], tr.x + 16.0f, tr.y + 79.0f, 14, rgba(205, 220, 228, 210), 0, false, false);
+    const char* label[DOCK_N] = {"Avisos", "Buscar", "Álbum", "Usuários", "Central", "Controles", "Configurações", "Energia"};
+    for (int i = 0; i < DOCK_N; i++) {
+        float x = 360 + i * 80.0f, y = 598;
+        bool f = app.focus == FOCUS_BUTTONS && app.buttonSel == i;
+        if (f) { strokeCircle(x, y, 30, 3, rgba(30,210,220,255)); drawText(label[i], x, 548, 16, WHITE, 1); }
+        fillCircle(x, y, 26, rgba(50,82,124,255));
+        if (i == 0) iconBook(x, y, rgba(255,90,60,255));
+        else if (i == 1) iconSearch(x, y, rgba(255,175,0,255));
+        else if (i == 2) iconAlbumPic(x, y, rgba(0,160,255,255));
+        else if (i == 3) iconUserBadge(x, y, rgba(40,200,60,255));
+        else if (i == 4) iconSmallPad(x, y, WHITE);
+        else if (i == 5) iconPad(x, y, WHITE);
+        else if (i == 6) iconGear(x, y, WHITE);
+        else iconPower(x, y, WHITE);
     }
+    hLine(13, SCREEN_W - 13, 659, 2, rgba(140,140,145,255));
+    if (gIsQlaunch && gHasRunningApp && current() && current()->id == gRunningAppId)
+        drawHints({{GLYPH_A, "Retomar"}, {GLYPH_PLUS, "Fechar jogo"}, {GLYPH_X, "Opções"}});
+    else
+        drawHints({{GLYPH_A, "Iniciar"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Grade"}});
 }
 
 static void renderHome() {
-    if (!app.grid || gTheme == 1) {
-        renderBackground();
-        drawParticles(0.25f);
-        if (gTheme != 1 && !app.grid && app.cardsAnim > 0.01f)
-            shade((int)(72.0f * app.cardsAnim));
-    }
-    if (!app.grid) {
-        if (gTheme == 1) renderTopPS4();
-        else renderTopBar();
-    }
+    renderBackground();
     if (!current()) {
         drawText(std::string("Nada na aba ") + TAB_NAMES[app.tab + 1], SCREEN_W / 2, 320, 30, WHITE, 1);
-        drawText("Use as opções de um item para movê-lo para cá", SCREEN_W / 2, 370, 20, rgba(200, 206, 226, 230), 1);
     } else if (app.grid) {
         renderGrid();
-    } else if (gTheme == 1) {
-        renderClassic();
     } else {
-        renderCarousel();
-        renderDetails();
-        if (gIsQlaunch && gHasRunningApp && current()->id == gRunningAppId)
-            drawHints({{GLYPH_A, "Retomar"}, {GLYPH_PLUS, "Fechar jogo"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Grade"}});
-        else
-            drawHints({{GLYPH_A, "Selecionar"}, {GLYPH_X, "Opções"}, {GLYPH_Y, "Grade"}});
+        renderMain();
     }
     if (app.unlockAnim < 0.995f) {
         // Animacao suave revelando a home (todos os temas e grade): veu escuro + onda circular dissolvendo
         float u = easeOutCubic(app.unlockAnim);
         float rem = 1.0f - u;
         shade((int)(rem * 195.0f));
-        if (gTheme != 1 && !app.grid)
+        if (!app.grid)
             strokeCircle(SCREEN_W * 0.5f, 342.0f, 102.0f + u * 520.0f, 2.5f, rgba(210, 228, 255, (int)(rem * 140.0f)));
     }
 }
@@ -7146,91 +6981,22 @@ static void renderOverlays() {
 }
 
 static void renderLock() {
-    float pulse = 0.5f + 0.5f * std::sin(gTime * 2.2f);
     const float ex = app.unlocking ? easeOutCubic(app.lockExit) : 0.0f;
     const float rem = 1.0f - ex;
-    const Profile* prof = (!gProfiles.empty() && app.activeProfile >= 0 && app.activeProfile < (int)gProfiles.size())
-        ? &gProfiles[app.activeProfile] : nullptr;
-
-    if (gTheme == 1) {
-        // Tema 1 (PS4): fundo Flow conforme gColor, barra superior translúcida,
-        // relógio grande, avatar + nome centralizados e saida suave para a home.
-        drawAtmosphere();
-        drawParticles(0.45f * (0.4f + 0.6f * rem));
-        SDL_SetRenderDrawColor(gRen, 0, 0, 0, (Uint8)(74 * rem));
-        SDL_FRect topBar = {0, -24.0f * ex, (float)SCREEN_W, 56.0f};
-        SDL_RenderFillRectF(gRen, &topBar);
-        hLine(0, SCREEN_W, 56.0f - 24.0f * ex, 1.0f, rgba(255, 255, 255, (int)(38 * rem)));
-        drawText("Nintendo Switch", 36, 17 - 24.0f * ex, 19, rgba(232, 238, 250, (int)(225 * rem)), 0, false, false);
-        if (gPsmOk) drawText(format("%u%%", cachedBatteryPct()), SCREEN_W - 140, 17 - 24.0f * ex, 18, rgba(235, 240, 250, (int)(230 * rem)), 2, false, false);
-        drawText(clockText(), SCREEN_W - 36, 17 - 24.0f * ex, 19, withAlpha(WHITE, rem), 2, false, false);
-
-        drawText(clockText(), 96 - 48.0f * ex, 210, 76, withAlpha(WHITE, rem), 0, true);
-        drawText("Modo de Repouso encerrado", 100 - 48.0f * ex, 304, 21, rgba(220, 230, 248, (int)(200 * rem)), 0, false, false);
-
-        float acx = SCREEN_W * 0.5f + 130.0f + 42.0f * ex;
-        float acy = 335.0f;
-        if (prof) {
-            glow(acx, acy, 200 + 220 * ex, 200 + 220 * ex, rgba(255, 255, 255, (int)((32 + 24 * pulse) * rem)));
-            strokeCircle(acx, acy, 64.0f + 58.0f * ex, 2.5f, rgba(255, 255, 255, (int)(190 * rem)));
-            drawAvatar(*prof, acx, acy, 58.0f * (1.0f + 0.14f * ex), rem);
-            drawText(ellipsize(prof->name, 26, true, 360), acx, acy + 78.0f + 18.0f * ex, 26, withAlpha(WHITE, rem), 1, true);
-        }
-
-        int pa = (int)((165 + 90 * pulse) * rem);
-        iconSmallPad(SCREEN_W / 2.0f - 235.0f, 613.0f + 26.0f * ex, rgba(255, 255, 255, pa));
-        drawText("Pressione qualquer botão para continuar", SCREEN_W / 2.0f + 12.0f, 600.0f + 26.0f * ex, 22, rgba(255, 255, 255, pa), 1, false, true);
-    } else {
-        // Tela de despertar estilo PS5 com animacao suave de saida (zoom do emblema + onda de luz)
-        drawAtmosphere();
-        drawParticles(0.95f * (0.35f + 0.65f * rem));
-
-        // Barra superior minimalista sobe e desaparece
-        const float topY = -28.0f * ex;
-        iconJoyConMini(50.0f, 44.0f + topY, 0.95f, rgba(235, 240, 252, (int)(215 * rem)));
-        drawText("Nintendo Switch", 72.0f, 33.0f + topY, 18, rgba(230, 236, 250, (int)(215 * rem)), 0, false, false);
-        if (gPsmOk) drawText(format("%u%%", cachedBatteryPct()), SCREEN_W - 132.0f, 33.0f + topY, 18, rgba(225, 232, 248, (int)(210 * rem)), 2, false, false);
-        drawText(clockText(), SCREEN_W - 48.0f, 30.0f + topY, 24, withAlpha(WHITE, rem), 2, false, false);
-
-        // Anel central estilo PS5 expande com onda expansiva suave ao sair
-        const float cx = SCREEN_W / 2.0f, cy = 342.0f;
-        const float sc = 1.0f + 0.34f * ex;
-        float ripple = std::fmod(gTime * 0.42f, 1.0f);
-        strokeCircle(cx, cy, 102.0f + ripple * 54.0f, 1.8f, rgba(200, 220, 255, (int)((1.0f - ripple) * 90.0f * rem)));
-        if (ex > 0.0f) {
-            strokeCircle(cx, cy, 102.0f + ex * 660.0f, 3.2f, rgba(210, 232, 255, (int)(rem * 210.0f)));
-            strokeCircle(cx, cy, 102.0f + ex * 400.0f, 2.0f, rgba(160, 200, 255, (int)(rem * 150.0f)));
-        }
-        glow(cx, cy, 380.0f + 420.0f * ex, 380.0f + 420.0f * ex, rgba(190, 212, 255, (int)((38 + 38 * pulse + 90 * ex) * rem)));
-        fillCircle(cx, cy, 102.0f * sc, rgba(14, 18, 32, (int)(130 * rem)));
-        strokeCircle(cx, cy, (102.0f + 2.5f * pulse) * sc, 2.4f, rgba(255, 255, 255, (int)((195 + 55 * pulse) * rem)));
-
-        // Simbolo Nintendo Switch central escalando suavemente
-        const SDL_Color bgInk = rgba(14, 18, 32, (int)(255 * rem));
-        const SDL_Color fg = rgba(255, 255, 255, (int)(255 * rem));
-        strokeRounded({cx - 50.0f * sc, cy - 54.0f * sc, 44.0f * sc, 108.0f * sc}, 18.0f * sc, 7.5f * sc, fg);
-        fillCircle(cx - 28.0f * sc, cy - 22.0f * sc, 9.0f * sc, fg);
-        fillRounded({cx + 6.0f * sc, cy - 54.0f * sc, 44.0f * sc, 108.0f * sc}, 18.0f * sc, fg);
-        fillCircle(cx + 28.0f * sc, cy + 16.0f * sc, 9.5f * sc, bgInk);
-
-        // Mensagem principal e capsula do perfil descem e desaparecem
-        const float botY = 30.0f * ex;
-        int ta = (int)((205 + 50 * pulse) * rem);
-        drawText("Pressione qualquer botão no seu controle.", SCREEN_W / 2.0f, 492.0f + botY, 24, rgba(255, 255, 255, ta), 1, true);
-        drawText("Modo de repouso encerrado", SCREEN_W / 2.0f, 528.0f + botY, 16, rgba(205, 214, 236, (int)(185 * rem)), 1, false, false);
-
-        if (prof) {
-            std::string pname = ellipsize(prof->name, 17, false, 240);
-            float pw = textWidth(pname, 17, false) + 64.0f;
-            SDL_FRect pill = {cx - pw * 0.5f, 586.0f + botY, pw, 42.0f};
-            fillRounded(pill, 21.0f, rgba(20, 24, 38, (int)(175 * rem)));
-            strokeRounded(pill, 21.0f, 1.0f, rgba(255, 255, 255, (int)(42 * rem)));
-            drawAvatar(*prof, pill.x + 21.0f, pill.y + 21.0f, 14.5f, rem);
-            fillCircle(pill.x + 31.0f, pill.y + 31.0f, 5.0f, rgba(12, 16, 26, (int)(255 * rem)));
-            fillCircle(pill.x + 31.0f, pill.y + 31.0f, 3.6f, rgba(64, 224, 120, (int)(255 * rem)));
-            drawText(pname, pill.x + 44.0f, pill.y + 11.0f, 17, rgba(242, 246, 255, (int)(235 * rem)), 0, false, false);
-        }
+    float pulse = 0.5f + 0.5f * std::sin(gTime * 2.0f);
+    renderBackground();
+    gradientQuad(0, 0, SCREEN_W, SCREEN_H, rgba(9,24,48,170), rgba(9,24,48,170), rgba(52,66,90,240), rgba(52,66,90,240));
+    drawText(clockText(), SCREEN_W / 2, 150 - 60 * ex, 96, withAlpha(WHITE, rem), 1, true);
+    time_t now = time(nullptr);
+    struct tm* t = localtime(&now);
+    if (t) drawText(format("%02d/%02d/%04d", t->tm_mday, t->tm_mon + 1, t->tm_year + 1900), SCREEN_W / 2, 272 - 60 * ex, 22, rgba(30,210,220,(int)(255 * rem)), 1);
+    if (app.activeProfile >= 0 && app.activeProfile < (int)gProfiles.size()) {
+        const Profile& p = gProfiles[app.activeProfile];
+        strokeCircle(SCREEN_W / 2, 420, 58, 3, rgba(30,210,220,(int)(255 * rem)));
+        drawAvatar(p, SCREEN_W / 2, 420, 52, rem);
+        drawText(ellipsize(p.name, 22, false, 360), SCREEN_W / 2, 494, 22, withAlpha(WHITE, rem), 1);
     }
+    drawText("Pressione qualquer botão", SCREEN_W / 2, 610 + 30 * ex, 20, rgba(255,255,255,(int)((160 + 95 * pulse) * rem)), 1);
     if (ex > 0.0f) shade((int)(ex * 215.0f));
     if (app.fade > 0) shade((int)(app.fade * app.fade * 255));
 }
